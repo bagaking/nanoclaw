@@ -27,6 +27,16 @@ interface ContainerInput {
   isMain: boolean;
   isScheduledTask?: boolean;
   assistantName?: string;
+  modelPolicy?: {
+    blockedModels?: string[];
+    costGuardModels?: string[];
+    costGuardThreshold?: number;
+    costGuardMargin?: number;
+    costGuardModelReserves?: Record<string, number>;
+    costGuardDynamicLookback?: number;
+    costGuardDynamicQuantile?: number;
+    costGuardDynamicMultiplier?: number;
+  };
   secrets?: Record<string, string>;
 }
 
@@ -107,6 +117,10 @@ async function readStdin(): Promise<string> {
 
 const OUTPUT_START_MARKER = '---NANOCLAW_OUTPUT_START---';
 const OUTPUT_END_MARKER = '---NANOCLAW_OUTPUT_END---';
+const DEFAULT_MAX_OUTPUT_TOKENS = '12000';
+const DELIVERABLE_INLINE_CHAR_LIMIT = 6000;
+const DELIVERABLE_PREVIEW_CHAR_LIMIT = 400;
+const DELIVERABLE_DIR = '/workspace/group/artifacts/deliverables';
 
 function writeOutput(output: ContainerOutput): void {
   console.log(OUTPUT_START_MARKER);
@@ -128,34 +142,367 @@ interface UsageSummary {
   costUSD?: number;
 }
 
+interface ModelPolicy {
+  blockedPatterns: string[];
+  costGuardPatterns: string[];
+  costGuardThreshold: number;
+  costGuardMargin: number;
+  costGuardReserveRules: ModelReserveRule[];
+  costGuardDynamicLookback: number;
+  costGuardDynamicQuantile: number;
+  costGuardDynamicMultiplier: number;
+}
+
+interface ModelReserveRule {
+  pattern: string;
+  reserve: number;
+}
+
+interface GuardReserve {
+  modelReserve: number;
+  staticReserve: number;
+}
+
+interface RolloverSummary {
+  mode: 'preflight' | 'postflight';
+  reason: string;
+  modelName: string;
+  billedTokens: number;
+  threshold: number;
+  baseMargin: number;
+  modelReserve: number;
+  staticReserve: number;
+  dynamicReserve: number;
+  limit: number;
+  recentQueryBilledTokens: number[];
+  predictedNextQueryTokens?: number;
+}
+
+interface QueryStats {
+  billedTokens: number;
+  modelName?: string;
+  lastResultText?: string;
+}
+
 function toNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
-function summarizeTextContent(content: unknown): { chars: number; blocks: number; tools: number } {
+function normalizeModelPattern(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function parseModelPatterns(values: string[] | undefined): string[] {
+  if (!Array.isArray(values)) return [];
+  return Array.from(
+    new Set(
+      values
+        .map((v) => normalizeModelPattern(v))
+        .filter(Boolean),
+    ),
+  );
+}
+
+function normalizeModelName(raw: string | undefined): string {
+  return (raw || '').trim().toLowerCase();
+}
+
+function modelMatchesPattern(modelName: string, pattern: string): boolean {
+  if (!pattern) return false;
+  if (pattern.endsWith('*')) {
+    return modelName.startsWith(pattern.slice(0, -1));
+  }
+  return modelName === pattern;
+}
+
+function isModelMatched(modelName: string, patterns: string[]): boolean {
+  if (!modelName || patterns.length === 0) return false;
+  return patterns.some((pattern) => modelMatchesPattern(modelName, pattern));
+}
+
+function billedTokensFromUsage(usage: UsageSummary | undefined): number {
+  if (!usage) return 0;
+  return (
+    usage.inputTokens +
+    usage.outputTokens +
+    usage.cacheCreationInputTokens +
+    usage.cacheReadInputTokens
+  );
+}
+
+const DEFAULT_COST_GUARD_RESERVE_RULES: ModelReserveRule[] = [
+  { pattern: 'claude-opus-4-6', reserve: 40000 },
+  { pattern: 'claude-opus-4-5', reserve: 40000 },
+  { pattern: 'claude-sonnet-4-5-20250929', reserve: 30000 },
+  { pattern: 'claude-sonnet-4-5', reserve: 30000 },
+  { pattern: 'claude-sonnet-4', reserve: 25000 },
+];
+
+function parseModelReserveRules(
+  raw: Record<string, number> | undefined,
+): ModelReserveRule[] {
+  if (!raw || typeof raw !== 'object') {
+    return [...DEFAULT_COST_GUARD_RESERVE_RULES];
+  }
+  const map = new Map<string, number>();
+  for (const [patternRaw, reserveRaw] of Object.entries(raw)) {
+    const pattern = normalizeModelPattern(patternRaw);
+    const reserve = Number.isFinite(reserveRaw) ? Math.floor(reserveRaw) : 0;
+    if (!pattern || reserve <= 0) continue;
+    const prev = map.get(pattern) || 0;
+    if (reserve > prev) map.set(pattern, reserve);
+  }
+  return Array.from(map.entries()).map(([pattern, reserve]) => ({ pattern, reserve }));
+}
+
+function percentile(values: number[], q: number): number {
+  if (values.length === 0) return 0;
+  if (values.length === 1) return values[0];
+  const sorted = [...values].sort((a, b) => a - b);
+  const clamped = Math.max(0, Math.min(1, q));
+  const index = clamped * (sorted.length - 1);
+  const lower = Math.floor(index);
+  const upper = Math.ceil(index);
+  if (lower === upper) return sorted[lower];
+  const ratio = index - lower;
+  return sorted[lower] + (sorted[upper] - sorted[lower]) * ratio;
+}
+
+function computeGuardReserve(modelName: string, modelPolicy: ModelPolicy): GuardReserve {
+  let modelReserve = 0;
+  for (const rule of modelPolicy.costGuardReserveRules) {
+    if (modelMatchesPattern(modelName, rule.pattern)) {
+      modelReserve = Math.max(modelReserve, rule.reserve);
+    }
+  }
+  return {
+    modelReserve,
+    staticReserve: Math.max(modelPolicy.costGuardMargin, modelReserve),
+  };
+}
+
+function estimateDynamicReserve(
+  modelPolicy: ModelPolicy,
+  staticReserve: number,
+  recentQueryBilledTokens: number[],
+): { dynamicReserve: number; predictedNextQueryTokens?: number } {
+  const lookback = Math.max(1, Math.floor(modelPolicy.costGuardDynamicLookback));
+  const history = recentQueryBilledTokens
+    .slice(-lookback)
+    .filter((value) => Number.isFinite(value) && value > 0);
+  if (history.length === 0) {
+    return { dynamicReserve: staticReserve };
+  }
+  const projected = Math.ceil(
+    percentile(history, modelPolicy.costGuardDynamicQuantile) *
+      modelPolicy.costGuardDynamicMultiplier,
+  );
+  return {
+    dynamicReserve: Math.max(staticReserve, projected),
+    predictedNextQueryTokens: projected,
+  };
+}
+
+function buildModelPolicy(input: ContainerInput): ModelPolicy {
+  const raw = input.modelPolicy;
+  return {
+    blockedPatterns: parseModelPatterns(raw?.blockedModels),
+    costGuardPatterns: parseModelPatterns(raw?.costGuardModels),
+    costGuardThreshold:
+      typeof raw?.costGuardThreshold === 'number' && raw.costGuardThreshold > 0
+        ? Math.floor(raw.costGuardThreshold)
+        : 125000,
+    costGuardMargin:
+      typeof raw?.costGuardMargin === 'number' && raw.costGuardMargin >= 0
+        ? Math.floor(raw.costGuardMargin)
+        : 10000,
+    costGuardReserveRules: parseModelReserveRules(raw?.costGuardModelReserves),
+    costGuardDynamicLookback:
+      typeof raw?.costGuardDynamicLookback === 'number' && raw.costGuardDynamicLookback > 0
+        ? Math.floor(raw.costGuardDynamicLookback)
+        : 6,
+    costGuardDynamicQuantile:
+      typeof raw?.costGuardDynamicQuantile === 'number' &&
+      raw.costGuardDynamicQuantile >= 0.5 &&
+      raw.costGuardDynamicQuantile <= 1
+        ? raw.costGuardDynamicQuantile
+        : 0.9,
+    costGuardDynamicMultiplier:
+      typeof raw?.costGuardDynamicMultiplier === 'number' &&
+      raw.costGuardDynamicMultiplier >= 1 &&
+      raw.costGuardDynamicMultiplier <= 3
+        ? raw.costGuardDynamicMultiplier
+        : 1.15,
+  };
+}
+
+function writeRolloverMemoryNote(
+  summary: RolloverSummary,
+  lastResultText: string | undefined,
+): string | null {
+  try {
+    const memoryDir = '/workspace/group/memory/rollovers';
+    fs.mkdirSync(memoryDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const filePath = path.join(memoryDir, `rollover-${stamp}.md`);
+    const lines = [
+      '# Session Rollover',
+      '',
+      `- time: ${new Date().toISOString()}`,
+      `- trigger_mode: ${summary.mode}`,
+      `- trigger_reason: ${summary.reason}`,
+      `- model: ${summary.modelName || 'unknown'}`,
+      `- billed_tokens: ${summary.billedTokens}`,
+      `- threshold: ${summary.threshold}`,
+      `- base_margin: ${summary.baseMargin}`,
+      `- model_reserve: ${summary.modelReserve}`,
+      `- static_reserve: ${summary.staticReserve}`,
+      `- dynamic_reserve: ${summary.dynamicReserve}`,
+      `- limit: ${summary.limit}`,
+      summary.predictedNextQueryTokens !== undefined
+        ? `- predicted_next_query_tokens: ${summary.predictedNextQueryTokens}`
+        : '- predicted_next_query_tokens: n/a',
+      summary.recentQueryBilledTokens.length > 0
+        ? `- recent_query_billed_tokens: ${summary.recentQueryBilledTokens.join(', ')}`
+        : '- recent_query_billed_tokens: n/a',
+      '',
+      '## Summary',
+      'Session rotated proactively to avoid entering the high-cost token tier.',
+      '',
+      '## Memory',
+      '- Preserve task continuity from this note and conversations history before taking new actions.',
+      '- Reuse completed findings; do not repeat expensive exploratory steps unless the user asks for a retry.',
+      '',
+      '## Evolution',
+      '- Keep the next response concise and action-first.',
+      '- Batch related tool calls when possible to reduce round trips and token burn.',
+      '- Ask for one critical clarification only if it unblocks a concrete next action.',
+      '',
+      '## Compact',
+      '- Treat this rollover note as compacted handoff memory for the new session.',
+      '- Read this file first, then continue the same user objective without restating the entire history.',
+      '',
+      '## Last Result Snippet',
+      '',
+      lastResultText ? lastResultText.slice(0, 2000) : '(none)',
+      '',
+    ];
+    fs.writeFileSync(filePath, lines.join('\n'), 'utf-8');
+    return filePath;
+  } catch (err) {
+    log(`Failed to write rollover memory note: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+function buildRolloverPrefix(summary: RolloverSummary, notePath: string | null): string {
+  const base = [
+    '[SYSTEM NOTICE]',
+    `Previous session was proactively rotated by cost guard (${summary.modelName}, mode=${summary.mode}, billed=${summary.billedTokens}, threshold=${summary.threshold}, reserve=${summary.dynamicReserve}).`,
+    notePath
+      ? `Read rollover handoff first: ${notePath}`
+      : 'Read recent memory/conversation files first to preserve continuity.',
+    'Before replying, run this compact handoff checklist:',
+    '1) Summary: produce a concise 3-5 bullet recap for yourself.',
+    '2) Memory: preserve any durable facts discovered next.',
+    '3) Evolution: pick one efficiency improvement for this run.',
+    '4) Compact: avoid repeating prior context unless required.',
+    'Then continue handling the same user objective normally.',
+    '',
+  ];
+  return base.join('\n');
+}
+
+function resetSessionGuardState(): {
+  sessionId: undefined;
+  resumeAt: undefined;
+  sessionBilledTokens: number;
+  sessionModelName: string;
+  sessionLastResultText: undefined;
+  sessionQueryBilledTokens: number[];
+} {
+  return {
+    sessionId: undefined,
+    resumeAt: undefined,
+    sessionBilledTokens: 0,
+    sessionModelName: '',
+    sessionLastResultText: undefined,
+    sessionQueryBilledTokens: [],
+  };
+}
+
+interface ContentStats {
+  textChars: number;
+  totalBlocks: number;
+  textBlocks: number;
+  toolUseBlocks: number;
+  toolResultBlocks: number;
+  imageBlocks: number;
+  otherBlocks: number;
+}
+
+function summarizeContentStats(content: unknown): ContentStats {
   if (typeof content === 'string') {
-    return { chars: content.length, blocks: 1, tools: 0 };
+    return {
+      textChars: content.length,
+      totalBlocks: 1,
+      textBlocks: 1,
+      toolUseBlocks: 0,
+      toolResultBlocks: 0,
+      imageBlocks: 0,
+      otherBlocks: 0,
+    };
   }
   if (!Array.isArray(content)) {
-    return { chars: 0, blocks: 0, tools: 0 };
+    return {
+      textChars: 0,
+      totalBlocks: 0,
+      textBlocks: 0,
+      toolUseBlocks: 0,
+      toolResultBlocks: 0,
+      imageBlocks: 0,
+      otherBlocks: 0,
+    };
   }
 
-  let chars = 0;
-  let blocks = 0;
-  let tools = 0;
+  let textChars = 0;
+  let totalBlocks = 0;
+  let textBlocks = 0;
+  let toolUseBlocks = 0;
+  let toolResultBlocks = 0;
+  let imageBlocks = 0;
+  let otherBlocks = 0;
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
-    blocks += 1;
+    totalBlocks += 1;
     const record = block as Record<string, unknown>;
     const type = typeof record.type === 'string' ? record.type : '';
     if (type === 'text' && typeof record.text === 'string') {
-      chars += record.text.length;
+      textBlocks += 1;
+      textChars += record.text.length;
     }
     if (type === 'tool_use') {
-      tools += 1;
+      toolUseBlocks += 1;
+    }
+    if (type === 'tool_result') {
+      toolResultBlocks += 1;
+    }
+    if (type === 'image') {
+      imageBlocks += 1;
+    }
+    if (type !== 'text' && type !== 'tool_use' && type !== 'tool_result' && type !== 'image') {
+      otherBlocks += 1;
     }
   }
-  return { chars, blocks, tools };
+  return {
+    textChars,
+    totalBlocks,
+    textBlocks,
+    toolUseBlocks,
+    toolResultBlocks,
+    imageBlocks,
+    otherBlocks,
+  };
 }
 
 function sanitizePreview(text: string): string {
@@ -181,6 +528,66 @@ function previewFromContent(content: unknown, maxChars = 1000): string {
   }
 
   return parts.join(' ').slice(0, maxChars);
+}
+
+function maybeOffloadLargeResult(
+  text: string,
+  modelName: string | undefined,
+): { resultText: string; deliverablePath?: string } {
+  if (text.length <= DELIVERABLE_INLINE_CHAR_LIMIT) {
+    return { resultText: text };
+  }
+
+  try {
+    fs.mkdirSync(DELIVERABLE_DIR, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const suffix = Math.random().toString(36).slice(2, 8);
+    const id = `dlv-${stamp}-${suffix}`;
+    const filename = `${id}.md`;
+    const filePath = path.join(DELIVERABLE_DIR, filename);
+    const indexPath = path.join(DELIVERABLE_DIR, 'index.jsonl');
+    const createdAt = new Date().toISOString();
+    const preview = sanitizePreview(text).slice(0, DELIVERABLE_PREVIEW_CHAR_LIMIT);
+
+    const deliverableBody = [
+      '# Deliverable',
+      '',
+      `- id: ${id}`,
+      `- created_at: ${createdAt}`,
+      `- model: ${modelName || 'unknown'}`,
+      `- chars: ${text.length}`,
+      '',
+      '## Content',
+      '',
+      text,
+      '',
+    ].join('\n');
+    fs.writeFileSync(filePath, deliverableBody, 'utf-8');
+
+    const indexEntry = {
+      id,
+      createdAt,
+      path: filePath,
+      chars: text.length,
+      model: modelName || 'unknown',
+    };
+    fs.appendFileSync(indexPath, `${JSON.stringify(indexEntry)}\n`, 'utf-8');
+
+    const inline = [
+      '[DELIVERABLE]',
+      'Large result was saved to keep chat concise.',
+      `- id: ${id}`,
+      `- path: ${filePath}`,
+      `- chars: ${text.length}`,
+      '',
+      'Preview:',
+      preview || '(empty)',
+    ].join('\n');
+    return { resultText: inline, deliverablePath: filePath };
+  } catch (err) {
+    log(`Failed to write deliverable output: ${err instanceof Error ? err.message : String(err)}`);
+    return { resultText: text };
+  }
 }
 
 function extractUsage(candidate: unknown): UsageSummary | undefined {
@@ -248,14 +655,20 @@ function summarizeMessage(message: unknown): string {
   const type = typeof record.type === 'string' ? record.type : '';
 
   if (type === 'assistant') {
-    const contentStats = summarizeTextContent((record.message as { content?: unknown } | undefined)?.content);
+    const contentStats = summarizeContentStats((record.message as { content?: unknown } | undefined)?.content);
     const assistantUuid = typeof record.uuid === 'string' ? ` uuid=${record.uuid}` : '';
-    return `assistant(chars=${contentStats.chars}, blocks=${contentStats.blocks}, tools=${contentStats.tools})${assistantUuid}`;
+    return `assistant(text_chars=${contentStats.textChars}, text_blocks=${contentStats.textBlocks}, tool_calls=${contentStats.toolUseBlocks}, tool_results=${contentStats.toolResultBlocks}, images=${contentStats.imageBlocks}, other_blocks=${contentStats.otherBlocks}, total_blocks=${contentStats.totalBlocks})${assistantUuid}`;
   }
 
   if (type === 'user') {
-    const contentStats = summarizeTextContent((record.message as { content?: unknown } | undefined)?.content);
-    return `user(chars=${contentStats.chars}, blocks=${contentStats.blocks})`;
+    const contentStats = summarizeContentStats((record.message as { content?: unknown } | undefined)?.content);
+    let sourceHint = '';
+    if (contentStats.textChars === 0 && contentStats.toolResultBlocks > 0) {
+      sourceHint = ', source=tool_result_only';
+    } else if (contentStats.textChars === 0 && contentStats.toolUseBlocks > 0) {
+      sourceHint = ', source=tool_call_only';
+    }
+    return `user(text_chars=${contentStats.textChars}, text_blocks=${contentStats.textBlocks}, tool_calls=${contentStats.toolUseBlocks}, tool_results=${contentStats.toolResultBlocks}, images=${contentStats.imageBlocks}, other_blocks=${contentStats.otherBlocks}, total_blocks=${contentStats.totalBlocks}${sourceHint})`;
   }
 
   if (type === 'result') {
@@ -530,8 +943,14 @@ async function runQuery(
   mcpServerPath: string,
   containerInput: ContainerInput,
   sdkEnv: Record<string, string | undefined>,
+  modelPolicy: ModelPolicy,
   resumeAt?: string,
-): Promise<{ newSessionId?: string; lastAssistantUuid?: string; closedDuringQuery: boolean }> {
+): Promise<{
+  newSessionId?: string;
+  lastAssistantUuid?: string;
+  closedDuringQuery: boolean;
+  stats: QueryStats;
+}> {
   const stream = new MessageStream();
   stream.push(prompt);
 
@@ -560,6 +979,9 @@ async function runQuery(
   let lastAssistantUuid: string | undefined;
   let messageCount = 0;
   let resultCount = 0;
+  let modelName: string | undefined;
+  let billedTokens = 0;
+  let lastResultText: string | undefined;
 
   // Load global CLAUDE.md as additional system context (shared across all groups)
   const globalClaudeMdPath = '/workspace/global/CLAUDE.md';
@@ -657,6 +1079,15 @@ async function runQuery(
     if (message.type === 'system' && message.subtype === 'init') {
       newSessionId = message.session_id;
       log(`Session initialized: ${newSessionId}`);
+      const initModel = normalizeModelName((message as { model?: string }).model);
+      if (initModel) {
+        modelName = initModel;
+      }
+      if (modelName && isModelMatched(modelName, modelPolicy.blockedPatterns)) {
+        throw new Error(
+          `Blocked model detected by policy: ${modelName}. Please change your model configuration.`,
+        );
+      }
     }
 
     if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_notification') {
@@ -666,9 +1097,19 @@ async function runQuery(
 
     if (message.type === 'result') {
       resultCount++;
-      const textResult = 'result' in message ? (message as { result?: string }).result : null;
-      const fallbackUsage = extractUsage((message as Record<string, unknown>).usage);
+      const rawTextResult = 'result' in message ? (message as { result?: string }).result : null;
+      let textResult = rawTextResult;
+      const fallbackUsage = findMessageUsage(message);
       const resultUsagePart = fallbackUsage ? ` usage(${formatUsageInline(fallbackUsage)})` : '';
+      billedTokens += billedTokensFromUsage(fallbackUsage);
+      if (rawTextResult) {
+        const offloaded = maybeOffloadLargeResult(rawTextResult, modelName);
+        textResult = offloaded.resultText;
+        if (offloaded.deliverablePath) {
+          log(`Offloaded large result to deliverable: ${offloaded.deliverablePath}`);
+        }
+        lastResultText = rawTextResult;
+      }
       log(`Result #${resultCount}: subtype=${message.subtype}${resultUsagePart}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
       writeOutput({
         status: 'success',
@@ -680,7 +1121,16 @@ async function runQuery(
 
   ipcPolling = false;
   log(`Query done. Messages: ${messageCount}, results: ${resultCount}, lastAssistantUuid: ${lastAssistantUuid || 'none'}, closedDuringQuery: ${closedDuringQuery}`);
-  return { newSessionId, lastAssistantUuid, closedDuringQuery };
+  return {
+    newSessionId,
+    lastAssistantUuid,
+    closedDuringQuery,
+    stats: {
+      billedTokens,
+      modelName,
+      lastResultText,
+    },
+  };
 }
 
 async function main(): Promise<void> {
@@ -707,9 +1157,14 @@ async function main(): Promise<void> {
   for (const [key, value] of Object.entries(containerInput.secrets || {})) {
     sdkEnv[key] = value;
   }
+  if (!sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS) {
+    sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS = DEFAULT_MAX_OUTPUT_TOKENS;
+  }
+  log(`Using CLAUDE_CODE_MAX_OUTPUT_TOKENS=${sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS}`);
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const mcpServerPath = path.join(__dirname, 'ipc-mcp-stdio.js');
+  const modelPolicy = buildModelPolicy(containerInput);
 
   let sessionId = containerInput.sessionId;
   fs.mkdirSync(IPC_INPUT_DIR, { recursive: true });
@@ -730,16 +1185,138 @@ async function main(): Promise<void> {
 
   // Query loop: run query → wait for IPC message → run new query → repeat
   let resumeAt: string | undefined;
+  let sessionBilledTokens = 0;
+  let sessionModelName = '';
+  let sessionLastResultText: string | undefined;
+  let sessionQueryBilledTokens: number[] = [];
+  let pendingRolloverPrefix: string | undefined;
   try {
     while (true) {
+      const preflightGuardModel =
+        isModelMatched(sessionModelName, modelPolicy.costGuardPatterns);
+      if (
+        preflightGuardModel &&
+        modelPolicy.costGuardThreshold > 0 &&
+        sessionBilledTokens > 0
+      ) {
+        const reserve = computeGuardReserve(sessionModelName, modelPolicy);
+        const dynamic = estimateDynamicReserve(
+          modelPolicy,
+          reserve.staticReserve,
+          sessionQueryBilledTokens,
+        );
+        const preflightLimit = Math.max(
+          0,
+          modelPolicy.costGuardThreshold - dynamic.dynamicReserve,
+        );
+        if (preflightLimit > 0 && sessionBilledTokens >= preflightLimit) {
+          const summary: RolloverSummary = {
+            mode: 'preflight',
+            reason: 'predicted next query may cross threshold',
+            modelName: sessionModelName,
+            billedTokens: sessionBilledTokens,
+            threshold: modelPolicy.costGuardThreshold,
+            baseMargin: modelPolicy.costGuardMargin,
+            modelReserve: reserve.modelReserve,
+            staticReserve: reserve.staticReserve,
+            dynamicReserve: dynamic.dynamicReserve,
+            limit: preflightLimit,
+            recentQueryBilledTokens: [...sessionQueryBilledTokens],
+            predictedNextQueryTokens: dynamic.predictedNextQueryTokens,
+          };
+          const notePath = writeRolloverMemoryNote(summary, sessionLastResultText);
+          log(
+            `Model cost preflight triggered for ${sessionModelName}: billed=${sessionBilledTokens}, limit=${preflightLimit}, dynamicReserve=${dynamic.dynamicReserve}.${notePath ? ` note=${notePath}` : ''}`,
+          );
+          pendingRolloverPrefix = buildRolloverPrefix(summary, notePath);
+          const reset = resetSessionGuardState();
+          sessionId = reset.sessionId;
+          resumeAt = reset.resumeAt;
+          sessionBilledTokens = reset.sessionBilledTokens;
+          sessionModelName = reset.sessionModelName;
+          sessionLastResultText = reset.sessionLastResultText;
+          sessionQueryBilledTokens = reset.sessionQueryBilledTokens;
+        }
+      }
+
+      const activePrompt = pendingRolloverPrefix
+        ? `${pendingRolloverPrefix}\n${prompt}`
+        : prompt;
+      pendingRolloverPrefix = undefined;
       log(`Starting query (session: ${sessionId || 'new'}, resumeAt: ${resumeAt || 'latest'})...`);
 
-      const queryResult = await runQuery(prompt, sessionId, mcpServerPath, containerInput, sdkEnv, resumeAt);
+      const queryResult = await runQuery(
+        activePrompt,
+        sessionId,
+        mcpServerPath,
+        containerInput,
+        sdkEnv,
+        modelPolicy,
+        resumeAt,
+      );
       if (queryResult.newSessionId) {
         sessionId = queryResult.newSessionId;
       }
       if (queryResult.lastAssistantUuid) {
         resumeAt = queryResult.lastAssistantUuid;
+      }
+      if (queryResult.stats.modelName && !sessionModelName) {
+        sessionModelName = queryResult.stats.modelName;
+      }
+      if (queryResult.stats.lastResultText) {
+        sessionLastResultText = queryResult.stats.lastResultText;
+      }
+      const queryBilledTokens = queryResult.stats.billedTokens;
+      if (queryBilledTokens > 0) {
+        sessionQueryBilledTokens.push(queryBilledTokens);
+        const maxHistory = Math.max(1, modelPolicy.costGuardDynamicLookback * 2);
+        if (sessionQueryBilledTokens.length > maxHistory) {
+          sessionQueryBilledTokens = sessionQueryBilledTokens.slice(-maxHistory);
+        }
+      }
+      sessionBilledTokens += queryBilledTokens;
+
+      const shouldGuardModel =
+        isModelMatched(sessionModelName, modelPolicy.costGuardPatterns);
+      if (shouldGuardModel && modelPolicy.costGuardThreshold > 0) {
+        const reserve = computeGuardReserve(sessionModelName, modelPolicy);
+        const hardLimit = Math.max(
+          0,
+          modelPolicy.costGuardThreshold - reserve.staticReserve,
+        );
+        if (hardLimit > 0 && sessionBilledTokens >= hardLimit) {
+          const dynamic = estimateDynamicReserve(
+            modelPolicy,
+            reserve.staticReserve,
+            sessionQueryBilledTokens,
+          );
+          const summary: RolloverSummary = {
+            mode: 'postflight',
+            reason: 'session billed tokens reached hard guard limit',
+            modelName: sessionModelName,
+            billedTokens: sessionBilledTokens,
+            threshold: modelPolicy.costGuardThreshold,
+            baseMargin: modelPolicy.costGuardMargin,
+            modelReserve: reserve.modelReserve,
+            staticReserve: reserve.staticReserve,
+            dynamicReserve: dynamic.dynamicReserve,
+            limit: hardLimit,
+            recentQueryBilledTokens: [...sessionQueryBilledTokens],
+            predictedNextQueryTokens: dynamic.predictedNextQueryTokens,
+          };
+          const notePath = writeRolloverMemoryNote(summary, sessionLastResultText);
+          log(
+            `Model cost hard guard triggered for ${sessionModelName}: billed=${sessionBilledTokens}, limit=${hardLimit}, staticReserve=${reserve.staticReserve}.${notePath ? ` note=${notePath}` : ''}`,
+          );
+          pendingRolloverPrefix = buildRolloverPrefix(summary, notePath);
+          const reset = resetSessionGuardState();
+          sessionId = reset.sessionId;
+          resumeAt = reset.resumeAt;
+          sessionBilledTokens = reset.sessionBilledTokens;
+          sessionModelName = reset.sessionModelName;
+          sessionLastResultText = reset.sessionLastResultText;
+          sessionQueryBilledTokens = reset.sessionQueryBilledTokens;
+        }
       }
 
       // If _close was consumed during the query, exit immediately.

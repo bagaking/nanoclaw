@@ -18,6 +18,14 @@ const envConfig = readEnvFile([
   'NANOCLAW_WEB_UI_ENABLED',
   'NANOCLAW_WEB_UI_HOST',
   'NANOCLAW_WEB_UI_PORT',
+  'MODEL_BLOCKLIST',
+  'MODEL_COST_GUARD_MODELS',
+  'MODEL_COST_GUARD_THRESHOLD',
+  'MODEL_COST_GUARD_MARGIN',
+  'MODEL_COST_GUARD_MODEL_RESERVES',
+  'MODEL_COST_GUARD_DYNAMIC_LOOKBACK',
+  'MODEL_COST_GUARD_DYNAMIC_QUANTILE',
+  'MODEL_COST_GUARD_DYNAMIC_MULTIPLIER',
   'CONTAINER_CPUS',
   'CONTAINER_MEMORY',
   'CONTAINER_PIDS_LIMIT',
@@ -148,6 +156,103 @@ export const FEISHU_REACTION_DONE =
     'DONE',
   );
 export const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || envConfig.TELEGRAM_BOT_TOKEN;
+
+function parseCsvSet(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  const parsed = parseInt(raw || '', 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return parsed;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = parseInt(raw || '', 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return parsed;
+}
+
+function parseBoundedFloat(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const parsed = parseFloat(raw || '');
+  if (!Number.isFinite(parsed) || parsed < min || parsed > max) return fallback;
+  return parsed;
+}
+
+function parseModelReserveMap(
+  raw: string | undefined,
+  fallback: Record<string, number>,
+): Record<string, number> {
+  // Undefined means no override, keep defaults. Empty string explicitly disables defaults.
+  if (raw === undefined) return { ...fallback };
+  if (!raw.trim()) return {};
+
+  const parsed: Record<string, number> = {};
+  for (const entry of raw.split(',')) {
+    const [patternRaw, reserveRaw] = entry.split('=');
+    const pattern = (patternRaw || '').trim();
+    const reserve = parseInt((reserveRaw || '').trim(), 10);
+    if (!pattern || !Number.isFinite(reserve) || reserve <= 0) continue;
+    parsed[pattern] = reserve;
+  }
+  return parsed;
+}
+
+// Optional model policy controls (passed into container agent-runner).
+export const MODEL_BLOCKLIST = parseCsvSet(
+  process.env.MODEL_BLOCKLIST || envConfig.MODEL_BLOCKLIST,
+);
+export const MODEL_COST_GUARD_MODELS = parseCsvSet(
+  process.env.MODEL_COST_GUARD_MODELS || envConfig.MODEL_COST_GUARD_MODELS,
+);
+export const MODEL_COST_GUARD_THRESHOLD = parseNonNegativeInt(
+  process.env.MODEL_COST_GUARD_THRESHOLD || envConfig.MODEL_COST_GUARD_THRESHOLD,
+  125000,
+);
+export const MODEL_COST_GUARD_MARGIN = parseNonNegativeInt(
+  process.env.MODEL_COST_GUARD_MARGIN || envConfig.MODEL_COST_GUARD_MARGIN,
+  10000,
+);
+const DEFAULT_MODEL_COST_GUARD_MODEL_RESERVES: Record<string, number> = {
+  'claude-opus-4-6': 40000,
+  'claude-opus-4-5': 40000,
+  'claude-sonnet-4-5-20250929': 30000,
+  'claude-sonnet-4-5': 30000,
+  'claude-sonnet-4': 25000,
+};
+export const MODEL_COST_GUARD_MODEL_RESERVES = parseModelReserveMap(
+  process.env.MODEL_COST_GUARD_MODEL_RESERVES ?? envConfig.MODEL_COST_GUARD_MODEL_RESERVES,
+  DEFAULT_MODEL_COST_GUARD_MODEL_RESERVES,
+);
+export const MODEL_COST_GUARD_DYNAMIC_LOOKBACK = parsePositiveInt(
+  process.env.MODEL_COST_GUARD_DYNAMIC_LOOKBACK ?? envConfig.MODEL_COST_GUARD_DYNAMIC_LOOKBACK,
+  6,
+);
+export const MODEL_COST_GUARD_DYNAMIC_QUANTILE = parseBoundedFloat(
+  process.env.MODEL_COST_GUARD_DYNAMIC_QUANTILE ?? envConfig.MODEL_COST_GUARD_DYNAMIC_QUANTILE,
+  0.9,
+  0.5,
+  1.0,
+);
+export const MODEL_COST_GUARD_DYNAMIC_MULTIPLIER = parseBoundedFloat(
+  process.env.MODEL_COST_GUARD_DYNAMIC_MULTIPLIER ?? envConfig.MODEL_COST_GUARD_DYNAMIC_MULTIPLIER,
+  1.15,
+  1.0,
+  3.0,
+);
 
 // Optional local monitor UI (HTTP) for observing chat flow.
 // Binds to localhost by default for safety.

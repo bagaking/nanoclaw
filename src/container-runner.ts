@@ -171,6 +171,16 @@ export interface ContainerInput {
   chatJid: string;
   isMain: boolean;
   isScheduledTask?: boolean;
+  modelPolicy?: {
+    blockedModels?: string[];
+    costGuardModels?: string[];
+    costGuardThreshold?: number;
+    costGuardMargin?: number;
+    costGuardModelReserves?: Record<string, number>;
+    costGuardDynamicLookback?: number;
+    costGuardDynamicQuantile?: number;
+    costGuardDynamicMultiplier?: number;
+  };
   secrets?: Record<string, string>;
 }
 
@@ -607,6 +617,7 @@ function buildVolumeMounts(
 function readSecrets(): Record<string, string> {
   const secrets = readEnvFile([
     'CLAUDE_CODE_OAUTH_TOKEN',
+    'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
     'ANTHROPIC_API_KEY',
     'ANTHROPIC_BASE_URL',
   ]);
@@ -623,6 +634,9 @@ function readSecrets(): Record<string, string> {
         }
         if (settings.env.CLAUDE_CODE_OAUTH_TOKEN && !secrets.CLAUDE_CODE_OAUTH_TOKEN) {
           secrets.CLAUDE_CODE_OAUTH_TOKEN = settings.env.CLAUDE_CODE_OAUTH_TOKEN;
+        }
+        if (settings.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS && !secrets.CLAUDE_CODE_MAX_OUTPUT_TOKENS) {
+          secrets.CLAUDE_CODE_MAX_OUTPUT_TOKENS = settings.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
         }
         if (settings.env.ANTHROPIC_BASE_URL && !secrets.ANTHROPIC_BASE_URL) {
           secrets.ANTHROPIC_BASE_URL = settings.env.ANTHROPIC_BASE_URL;
