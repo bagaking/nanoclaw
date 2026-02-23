@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y \
     libxshmfence1 \
     curl \
     git \
+    golang-go \
     && rm -rf /var/lib/apt/lists/*
 
 # Set Chromium path for agent-browser

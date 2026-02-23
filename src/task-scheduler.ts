@@ -3,9 +3,16 @@ import { CronExpressionParser } from 'cron-parser';
 import fs from 'fs';
 
 import {
-  ASSISTANT_NAME,
   IDLE_TIMEOUT,
   MAIN_GROUP_FOLDER,
+  MODEL_BLOCKLIST,
+  MODEL_COST_GUARD_DYNAMIC_LOOKBACK,
+  MODEL_COST_GUARD_DYNAMIC_MULTIPLIER,
+  MODEL_COST_GUARD_DYNAMIC_QUANTILE,
+  MODEL_COST_GUARD_MARGIN,
+  MODEL_COST_GUARD_MODEL_RESERVES,
+  MODEL_COST_GUARD_MODELS,
+  MODEL_COST_GUARD_THRESHOLD,
   SCHEDULER_POLL_INTERVAL,
   TIMEZONE,
 } from './config.js';
@@ -134,7 +141,16 @@ async function runTask(
         chatJid: task.chat_jid,
         isMain,
         isScheduledTask: true,
-        assistantName: ASSISTANT_NAME,
+        modelPolicy: {
+          blockedModels: MODEL_BLOCKLIST,
+          costGuardModels: MODEL_COST_GUARD_MODELS,
+          costGuardThreshold: MODEL_COST_GUARD_THRESHOLD,
+          costGuardMargin: MODEL_COST_GUARD_MARGIN,
+          costGuardModelReserves: MODEL_COST_GUARD_MODEL_RESERVES,
+          costGuardDynamicLookback: MODEL_COST_GUARD_DYNAMIC_LOOKBACK,
+          costGuardDynamicQuantile: MODEL_COST_GUARD_DYNAMIC_QUANTILE,
+          costGuardDynamicMultiplier: MODEL_COST_GUARD_DYNAMIC_MULTIPLIER,
+        },
       },
       (proc, containerName) => deps.onProcess(task.chat_jid, proc, containerName, task.group_folder),
       async (streamedOutput: ContainerOutput) => {
