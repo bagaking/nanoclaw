@@ -117,7 +117,6 @@ async function readStdin(): Promise<string> {
 
 const OUTPUT_START_MARKER = '---NANOCLAW_OUTPUT_START---';
 const OUTPUT_END_MARKER = '---NANOCLAW_OUTPUT_END---';
-const DEFAULT_MAX_OUTPUT_TOKENS = '12000';
 const DELIVERABLE_INLINE_CHAR_LIMIT = 6000;
 const DELIVERABLE_PREVIEW_CHAR_LIMIT = 400;
 const DELIVERABLE_DIR = '/workspace/group/artifacts/deliverables';
@@ -528,6 +527,12 @@ function previewFromContent(content: unknown, maxChars = 1000): string {
   }
 
   return parts.join(' ').slice(0, maxChars);
+}
+
+function normalizePositiveIntEnv(value: string | undefined): string | undefined {
+  const parsed = parseInt((value || '').trim(), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+  return String(parsed);
 }
 
 function maybeOffloadLargeResult(
@@ -1001,6 +1006,18 @@ async function runQuery(
   const promptAppendParts: string[] = [];
   if (mainClaudeMd) promptAppendParts.push(mainClaudeMd);
   if (globalClaudeMd) promptAppendParts.push(globalClaudeMd);
+  const configuredMaxOutputTokens = normalizePositiveIntEnv(
+    sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS,
+  );
+  const runtimeOutputPolicy = [
+    '## Runtime Output Policy',
+    configuredMaxOutputTokens
+      ? `- Hard output token limit per response: ${configuredMaxOutputTokens}.`
+      : '- Output token limits may still be enforced by upstream model defaults.',
+    '- If content is large, write full payload to `/workspace/group/artifacts/deliverables/` and return summary + deliverable id/path only.',
+    '- Keep chat responses concise and avoid dumping large payload inline.',
+  ].join('\n');
+  promptAppendParts.push(runtimeOutputPolicy);
   const appendedSystemPrompt = promptAppendParts.join('\n\n');
 
   // Discover additional directories mounted at /workspace/extra/*
@@ -1157,10 +1174,16 @@ async function main(): Promise<void> {
   for (const [key, value] of Object.entries(containerInput.secrets || {})) {
     sdkEnv[key] = value;
   }
-  if (!sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS) {
-    sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS = DEFAULT_MAX_OUTPUT_TOKENS;
+  const configuredMaxOutputTokens = normalizePositiveIntEnv(
+    sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS,
+  );
+  if (configuredMaxOutputTokens) {
+    sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS = configuredMaxOutputTokens;
+    log(`Using configured CLAUDE_CODE_MAX_OUTPUT_TOKENS=${configuredMaxOutputTokens}`);
+  } else {
+    delete sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+    log('No CLAUDE_CODE_MAX_OUTPUT_TOKENS configured; using upstream model defaults.');
   }
-  log(`Using CLAUDE_CODE_MAX_OUTPUT_TOKENS=${sdkEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS}`);
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const mcpServerPath = path.join(__dirname, 'ipc-mcp-stdio.js');

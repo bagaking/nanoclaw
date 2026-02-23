@@ -1034,6 +1034,21 @@ export async function runContainerAgent(
       fs.writeFileSync(logFile, logLines.join('\n'));
       logger.debug({ logFile, verbose: isVerbose }, 'Container log written');
 
+      if (code !== 0 && onOutput && hadStreamingOutput) {
+        logger.warn(
+          { group: group.name, containerName, code, duration, newSessionId },
+          'Container exited non-zero after streaming output; treating run as completed',
+        );
+        outputChain.then(() => {
+          resolve({
+            status: 'success',
+            result: null,
+            newSessionId,
+          });
+        });
+        return;
+      }
+
       if (code !== 0) {
         logger.error(
           {

@@ -65,6 +65,15 @@ let messageLoopRunning = false;
 
 let channel: import('./types.js').Channel | undefined = undefined;
 const queue = new GroupQueue();
+const MAX_OUTPUT_TOKENS_ERROR_RE =
+  /API Error:\s*Claude's response exceeded the \d+ output token maximum/i;
+const MAX_OUTPUT_FALLBACK_MESSAGE = [
+  '输出过长导致本轮失败。',
+  '我会在下一轮使用全新会话重试，并要求精简回复 + 大内容写入 deliverables。',
+  '请回复“继续”触发重试。',
+].join('\n');
+const FORCE_FRESH_SESSION_GROUPS_KEY = 'force_fresh_session_groups';
+let forceFreshSessionGroups = new Set<string>();
 
 // Track which inbound message (by message_id) is currently being worked on,
 // so we can update Feishu reactions when a query finishes.
@@ -124,11 +133,23 @@ async function markFeishuWorkFinished(
 function loadState(): void {
   lastTimestamp = getRouterState('last_timestamp') || '';
   const agentTs = getRouterState('last_agent_timestamp');
+  const forceFreshSessionGroupsRaw = getRouterState(FORCE_FRESH_SESSION_GROUPS_KEY);
   try {
     lastAgentTimestamp = agentTs ? JSON.parse(agentTs) : {};
   } catch {
     logger.warn('Corrupted last_agent_timestamp in DB, resetting');
     lastAgentTimestamp = {};
+  }
+  try {
+    const parsed = forceFreshSessionGroupsRaw
+      ? (JSON.parse(forceFreshSessionGroupsRaw) as string[])
+      : [];
+    forceFreshSessionGroups = new Set(
+      Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string' && item.trim()) : [],
+    );
+  } catch {
+    logger.warn('Corrupted force_fresh_session_groups in DB, resetting');
+    forceFreshSessionGroups = new Set();
   }
   sessions = getAllSessions();
   registeredGroups = getAllRegisteredGroups();
@@ -144,6 +165,21 @@ function saveState(): void {
     'last_agent_timestamp',
     JSON.stringify(lastAgentTimestamp),
   );
+  setRouterState(
+    FORCE_FRESH_SESSION_GROUPS_KEY,
+    JSON.stringify(Array.from(forceFreshSessionGroups)),
+  );
+}
+
+function markFreshSessionRequired(groupFolder: string): void {
+  if (forceFreshSessionGroups.has(groupFolder)) return;
+  forceFreshSessionGroups.add(groupFolder);
+  saveState();
+}
+
+function clearFreshSessionRequirement(groupFolder: string): void {
+  if (!forceFreshSessionGroups.delete(groupFolder)) return;
+  saveState();
 }
 
 function registerGroup(jid: string, group: RegisteredGroup): void {
@@ -268,6 +304,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   let hadError = false;
   let outputSentToUser = false;
   let feishuDoneMarked = false;
+  let maxOutputFailureHandled = false;
 
   // 检查通道是否已定义
   if (!channel) {
@@ -295,6 +332,30 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       // Strip <internal>...</internal> blocks — agent uses these for internal reasoning
       const text = raw.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
       logger.info({ group: group.name }, `Agent output: ${raw.slice(0, 200)}`);
+      if (text && MAX_OUTPUT_TOKENS_ERROR_RE.test(text)) {
+        if (!maxOutputFailureHandled) {
+          maxOutputFailureHandled = true;
+          markFreshSessionRequired(group.folder);
+          queue.closeStdin(chatJid);
+          logger.warn(
+            {
+              group: group.name,
+              chatJid,
+              groupFolder: group.folder,
+            },
+            'Output-token-limit error detected; ending current round and requiring fresh session next round',
+          );
+          await sendBotMessage(chatJid, MAX_OUTPUT_FALLBACK_MESSAGE);
+          outputSentToUser = true;
+          hadError = true;
+          if (!feishuDoneMarked) {
+            await markFeishuWorkFinished(activeChannel, chatJid, 'error');
+            feishuDoneMarked = true;
+          }
+        }
+        resetIdleTimer();
+        return;
+      }
       if (text) {
         await sendBotMessage(chatJid, text);
         outputSentToUser = true;
@@ -367,7 +428,14 @@ async function runAgent(
   onOutput?: (output: ContainerOutput) => Promise<void>,
 ): Promise<'success' | 'error'> {
   const isMain = group.folder === MAIN_GROUP_FOLDER;
-  const sessionId = sessions[group.folder];
+  const forceFreshSession = forceFreshSessionGroups.has(group.folder);
+  const sessionId = forceFreshSession ? undefined : sessions[group.folder];
+  if (forceFreshSession) {
+    logger.warn(
+      { group: group.name, groupFolder: group.folder },
+      'Fresh session is required for this round after previous output-token-limit failure',
+    );
+  }
 
   // Update tasks snapshot for container to read (filtered by group)
   const tasks = getAllTasks();
@@ -400,6 +468,7 @@ async function runAgent(
         if (output.newSessionId) {
           sessions[group.folder] = output.newSessionId;
           setSession(group.folder, output.newSessionId);
+          clearFreshSessionRequirement(group.folder);
         }
         await onOutput(output);
       }
@@ -432,6 +501,7 @@ async function runAgent(
     if (output.newSessionId) {
       sessions[group.folder] = output.newSessionId;
       setSession(group.folder, output.newSessionId);
+      clearFreshSessionRequirement(group.folder);
     }
 
     if (output.status === 'error') {

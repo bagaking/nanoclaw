@@ -3,7 +3,6 @@ import { CronExpressionParser } from 'cron-parser';
 import fs from 'fs';
 
 import {
-  ASSISTANT_NAME,
   IDLE_TIMEOUT,
   MAIN_GROUP_FOLDER,
   MODEL_BLOCKLIST,
@@ -142,7 +141,6 @@ async function runTask(
         chatJid: task.chat_jid,
         isMain,
         isScheduledTask: true,
-        assistantName: ASSISTANT_NAME,
         modelPolicy: {
           blockedModels: MODEL_BLOCKLIST,
           costGuardModels: MODEL_COST_GUARD_MODELS,
