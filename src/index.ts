@@ -1,21 +1,27 @@
+import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
 import {
   ASSISTANT_NAME,
+  DATA_DIR,
+  FEISHU_REACTION_DONE,
+  FEISHU_REACTION_WORK,
   IDLE_TIMEOUT,
   MAIN_GROUP_FOLDER,
   POLL_INTERVAL,
   TRIGGER_PATTERN,
 } from './config.js';
 import { WhatsAppChannel } from './channels/whatsapp.js';
+import { FeishuChannel } from './channels/feishu.js';
+import { TelegramChannel } from './channels/telegram.js';
+import { NANOCLAW_CHANNEL, TELEGRAM_BOT_TOKEN } from './config.js';
 import {
   ContainerOutput,
   runContainerAgent,
   writeGroupsSnapshot,
   writeTasksSnapshot,
 } from './container-runner.js';
-import { cleanupOrphans, ensureContainerRuntimeRunning } from './container-runtime.js';
 import {
   getAllChats,
   getAllRegisteredGroups,
@@ -30,13 +36,14 @@ import {
   setSession,
   storeChatMetadata,
   storeMessage,
+  storeMessageDirect,
 } from './db.js';
 import { GroupQueue } from './group-queue.js';
-import { resolveGroupFolderPath } from './group-folder.js';
 import { startIpcWatcher } from './ipc.js';
-import { findChannel, formatMessages, formatOutbound } from './router.js';
+import { startMonitorServer } from './monitor-ui.js';
+import { formatMessages, formatOutbound } from './router.js';
 import { startSchedulerLoop } from './task-scheduler.js';
-import { Channel, NewMessage, RegisteredGroup } from './types.js';
+import { NewMessage, RegisteredGroup } from './types.js';
 import { logger } from './logger.js';
 
 // Re-export for backwards compatibility during refactor
@@ -48,9 +55,63 @@ let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
 let messageLoopRunning = false;
 
-let whatsapp: WhatsAppChannel;
-const channels: Channel[] = [];
+let channel: import('./types.js').Channel | undefined = undefined;
 const queue = new GroupQueue();
+
+// Track which inbound message (by message_id) is currently being worked on,
+// so we can update Feishu reactions when a query finishes.
+const pendingFeishuWorkMessageIds = new Map<string, string[]>();
+
+async function markFeishuWorkStarted(
+  activeChannel: import('./types.js').Channel,
+  chatJid: string,
+  messageId: string | undefined,
+): Promise<void> {
+  if (!messageId) return;
+  if (activeChannel.name !== 'feishu') return;
+
+  // Always enqueue so we can "finish" even if the reaction API call fails.
+  const q = pendingFeishuWorkMessageIds.get(chatJid) || [];
+  q.push(messageId);
+  pendingFeishuWorkMessageIds.set(chatJid, q);
+
+  if (typeof activeChannel.addReaction !== 'function') return;
+  try {
+    await activeChannel.addReaction(messageId, FEISHU_REACTION_WORK);
+  } catch (err) {
+    logger.warn({ err, chatJid, messageId }, 'Failed to add Feishu work reaction');
+  }
+}
+
+async function markFeishuWorkFinished(
+  activeChannel: import('./types.js').Channel,
+  chatJid: string,
+  outcome: 'success' | 'error',
+): Promise<void> {
+  if (activeChannel.name !== 'feishu') return;
+  const q = pendingFeishuWorkMessageIds.get(chatJid);
+  const messageId = q?.shift();
+  if (!messageId) return;
+  if (q && q.length === 0) pendingFeishuWorkMessageIds.delete(chatJid);
+
+  if (typeof activeChannel.addReaction === 'function') {
+    try {
+      // Mark completion. We use the same "done" emoji even for errors, since
+      // the user-visible intent is "finished processing". Debug via logs if needed.
+      await activeChannel.addReaction(messageId, FEISHU_REACTION_DONE);
+    } catch (err) {
+      logger.warn({ err, chatJid, messageId, outcome }, 'Failed to add Feishu done reaction');
+    }
+  }
+
+  if (typeof activeChannel.removeOwnReactionByEmoji === 'function') {
+    try {
+      await activeChannel.removeOwnReactionByEmoji(messageId, FEISHU_REACTION_WORK);
+    } catch (err) {
+      logger.warn({ err, chatJid, messageId, outcome }, 'Failed to remove Feishu work reaction');
+    }
+  }
+}
 
 function loadState(): void {
   lastTimestamp = getRouterState('last_timestamp') || '';
@@ -78,27 +139,48 @@ function saveState(): void {
 }
 
 function registerGroup(jid: string, group: RegisteredGroup): void {
-  let groupDir: string;
-  try {
-    groupDir = resolveGroupFolderPath(group.folder);
-  } catch (err) {
-    logger.warn(
-      { jid, folder: group.folder, err },
-      'Rejecting group registration with invalid folder',
-    );
-    return;
-  }
-
   registeredGroups[jid] = group;
   setRegisteredGroup(jid, group);
 
   // Create group folder
+  const groupDir = path.join(DATA_DIR, '..', 'groups', group.folder);
   fs.mkdirSync(path.join(groupDir, 'logs'), { recursive: true });
 
   logger.info(
     { jid, name: group.name, folder: group.folder },
     'Group registered',
   );
+}
+
+async function sendBotMessage(chatJid: string, text: string): Promise<void> {
+  if (!channel) {
+    throw new Error('Channel not initialized');
+  }
+
+  await channel.sendMessage(chatJid, text);
+
+  // WhatsApp echoes outgoing messages back via messages.upsert (fromMe=true),
+  // so we skip manual persistence there to avoid duplicates in the DB/UI.
+  if (channel.name === 'whatsapp') return;
+
+  const now = new Date().toISOString();
+  const content = `${ASSISTANT_NAME}: ${text}`; // Matches Telegram/Feishu channel behavior.
+
+  try {
+    storeChatMetadata(chatJid, now);
+    storeMessageDirect({
+      id: `bot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      chat_jid: chatJid,
+      sender: 'nanoclaw-bot',
+      sender_name: ASSISTANT_NAME,
+      content,
+      timestamp: now,
+      is_from_me: true,
+      is_bot_message: true,
+    });
+  } catch (err) {
+    logger.warn({ err, chatJid }, 'Failed to persist outbound bot message');
+  }
 }
 
 /**
@@ -110,7 +192,7 @@ export function getAvailableGroups(): import('./container-runner.js').AvailableG
   const registeredJids = new Set(Object.keys(registeredGroups));
 
   return chats
-    .filter((c) => c.jid !== '__group_sync__' && c.is_group)
+    .filter((c) => c.jid !== '__group_sync__' && c.jid.endsWith('@g.us'))
     .map((c) => ({
       jid: c.jid,
       name: c.name,
@@ -131,12 +213,6 @@ export function _setRegisteredGroups(groups: Record<string, RegisteredGroup>): v
 async function processGroupMessages(chatJid: string): Promise<boolean> {
   const group = registeredGroups[chatJid];
   if (!group) return true;
-
-  const channel = findChannel(channels, chatJid);
-  if (!channel) {
-    console.log(`Warning: no channel owns JID ${chatJid}, skipping messages`);
-    return true;
-  }
 
   const isMainGroup = group.folder === MAIN_GROUP_FOLDER;
 
@@ -178,9 +254,31 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     }, IDLE_TIMEOUT);
   };
 
-  await channel.setTyping?.(chatJid, true);
+  // 使用当前通道而不是硬编码的 whatsapp 变量
+  // 注意：这里我们需要访问 main 函数中创建的 channel 变量，或者通过其他方式获取它
+  // 为了简单起见，我们暂时假设通道已全局可用（这不是最佳实践，但在这种情况下是可接受的）
   let hadError = false;
   let outputSentToUser = false;
+  let feishuDoneMarked = false;
+
+  // 检查通道是否已定义
+  if (!channel) {
+    logger.error('Channel not initialized');
+    return false;
+  }
+  const activeChannel = channel;
+
+  // 检查通道是否支持 typing 方法
+  if ('setTyping' in activeChannel) {
+    await (activeChannel as any).setTyping(chatJid, true);
+  }
+
+  // Reaction: mark "work started" on the triggering message.
+  await markFeishuWorkStarted(
+    activeChannel,
+    chatJid,
+    missedMessages[missedMessages.length - 1]?.id,
+  );
 
   const output = await runAgent(group, prompt, chatJid, async (result) => {
     // Streaming output callback — called for each agent result
@@ -190,24 +288,52 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       const text = raw.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
       logger.info({ group: group.name }, `Agent output: ${raw.slice(0, 200)}`);
       if (text) {
-        await channel.sendMessage(chatJid, text);
+        await sendBotMessage(chatJid, text);
         outputSentToUser = true;
+        // Mark done as soon as we deliver a visible response to avoid
+        // waiting for the long-lived query stream to fully close.
+        if (!feishuDoneMarked) {
+          await markFeishuWorkFinished(activeChannel, chatJid, 'success');
+          feishuDoneMarked = true;
+        }
       }
       // Only reset idle timer on actual results, not session-update markers (result: null)
       resetIdleTimer();
     }
 
-    if (result.status === 'success') {
-      queue.notifyIdle(chatJid);
+    // A session-update marker (result:null) is emitted after each query ends.
+    // Use it to mark "done" and remove the work reaction promptly.
+    if (result.status === 'success' && result.result === null) {
+      if (!feishuDoneMarked) {
+        await markFeishuWorkFinished(activeChannel, chatJid, 'success');
+        feishuDoneMarked = true;
+      }
     }
 
     if (result.status === 'error') {
       hadError = true;
+      if (!feishuDoneMarked) {
+        await markFeishuWorkFinished(activeChannel, chatJid, 'error');
+        feishuDoneMarked = true;
+      }
     }
   });
 
-  await channel.setTyping?.(chatJid, false);
+  if ('setTyping' in activeChannel) {
+    await (activeChannel as any).setTyping(chatJid, false);
+  }
+
   if (idleTimer) clearTimeout(idleTimer);
+  // Fallback reaction completion for query endings that do not emit a
+  // result:null session-update marker (e.g. close sentinel consumed mid-query).
+  if (!feishuDoneMarked) {
+    await markFeishuWorkFinished(
+      activeChannel,
+      chatJid,
+      output === 'error' || hadError ? 'error' : 'success',
+    );
+    feishuDoneMarked = true;
+  }
 
   if (output === 'error' || hadError) {
     // If we already sent output to the user, don't roll back the cursor —
@@ -280,7 +406,6 @@ async function runAgent(
         groupFolder: group.folder,
         chatJid,
         isMain,
-        assistantName: ASSISTANT_NAME,
       },
       (proc, containerName) => queue.registerProcess(chatJid, proc, containerName, group.folder),
       wrappedOnOutput,
@@ -342,12 +467,6 @@ async function startMessageLoop(): Promise<void> {
           const group = registeredGroups[chatJid];
           if (!group) continue;
 
-          const channel = findChannel(channels, chatJid);
-          if (!channel) {
-            console.log(`Warning: no channel owns JID ${chatJid}, skipping messages`);
-            continue;
-          }
-
           const isMainGroup = group.folder === MAIN_GROUP_FOLDER;
           const needsTrigger = !isMainGroup && group.requiresTrigger !== false;
 
@@ -377,13 +496,21 @@ async function startMessageLoop(): Promise<void> {
               { chatJid, count: messagesToSend.length },
               'Piped messages to active container',
             );
+            // Reaction: mark "work started" on the newest inbound message we just piped.
+            if (channel) {
+              markFeishuWorkStarted(
+                channel,
+                chatJid,
+                messagesToSend[messagesToSend.length - 1]?.id,
+              ).catch(() => {});
+            }
             lastAgentTimestamp[chatJid] =
               messagesToSend[messagesToSend.length - 1].timestamp;
             saveState();
             // Show typing indicator while the container processes the piped message
-            channel.setTyping?.(chatJid, true)?.catch((err) =>
-              logger.warn({ chatJid, err }, 'Failed to set typing indicator'),
-            );
+            if (channel && 'setTyping' in channel) {
+              (channel as any).setTyping(chatJid, true);
+            }
           } else {
             // No active container — enqueue for a new one
             queue.enqueueMessageCheck(chatJid);
@@ -416,8 +543,57 @@ function recoverPendingMessages(): void {
 }
 
 function ensureContainerSystemRunning(): void {
-  ensureContainerRuntimeRunning();
-  cleanupOrphans();
+  // 检查 Docker 是否正在运行
+  try {
+    execSync('docker info', { stdio: 'pipe' });
+    logger.debug('Docker system already running');
+  } catch {
+    logger.error('Docker system is not running');
+    console.error(
+      '\n╔════════════════════════════════════════════════════════════════╗',
+    );
+    console.error(
+      '║  FATAL: Docker system failed to start                          ║',
+    );
+    console.error(
+      '║                                                                ║',
+    );
+    console.error(
+      '║  Agents cannot run without Docker. To fix:                     ║',
+    );
+    console.error(
+      '║  1. Install Docker from: https://www.docker.com/               ║',
+    );
+    console.error(
+      '║  2. Start Docker Desktop or Docker Engine                     ║',
+    );
+    console.error(
+      '║  3. Restart NanoClaw                                          ║',
+    );
+    console.error(
+      '╚════════════════════════════════════════════════════════════════╝\n',
+    );
+    throw new Error('Docker system is required but failed to start');
+  }
+
+  // Kill and clean up orphaned NanoClaw containers from previous runs
+  try {
+    const output = execSync('docker ps --filter "name=nanoclaw-" --format "{{.Names}}"', {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      encoding: 'utf-8',
+    });
+    const orphans = output.trim().split('\n').filter(n => n);
+    for (const name of orphans) {
+      try {
+        execSync(`docker stop ${name}`, { stdio: 'pipe' });
+      } catch { /* already stopped */ }
+    }
+    if (orphans.length > 0) {
+      logger.info({ count: orphans.length, names: orphans }, 'Stopped orphaned containers');
+    }
+  } catch (err) {
+    logger.warn({ err }, 'Failed to clean up orphaned containers');
+  }
 }
 
 async function main(): Promise<void> {
@@ -426,28 +602,63 @@ async function main(): Promise<void> {
   logger.info('Database initialized');
   loadState();
 
+  // 决定使用哪个通道
+  const channelType = NANOCLAW_CHANNEL;
+
+  if (channelType === 'feishu') {
+    channel = new FeishuChannel({
+      onMessage: (chatJid, msg) => storeMessage(msg),
+      onChatMetadata: (chatJid, timestamp) => storeChatMetadata(chatJid, timestamp),
+      registeredGroups: () => registeredGroups,
+    });
+  } else if (channelType === 'telegram') {
+    channel = new TelegramChannel({
+      onMessage: (chatJid, msg) => storeMessage(msg),
+      onChatMetadata: (chatJid, timestamp) => storeChatMetadata(chatJid, timestamp),
+      registeredGroups: () => registeredGroups,
+      botToken: TELEGRAM_BOT_TOKEN,
+    });
+  } else {
+    // 默认使用 WhatsApp
+    channel = new WhatsAppChannel({
+      onMessage: (chatJid, msg) => storeMessage(msg),
+      onChatMetadata: (chatJid, timestamp) => storeChatMetadata(chatJid, timestamp),
+      registeredGroups: () => registeredGroups,
+    });
+  }
+
+  if (!channel) {
+    throw new Error('Channel failed to initialize');
+  }
+
+  // Capture a stable reference for the rest of main(). The global `channel`
+  // is used by the message loop, so we must NOT shadow it here.
+  const activeChannel = channel;
+  let monitor: ReturnType<typeof startMonitorServer> | undefined;
+
   // Graceful shutdown handlers
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Shutdown signal received');
     await queue.shutdown(10000);
-    for (const ch of channels) await ch.disconnect();
+    if (monitor) {
+      try {
+        await monitor.close();
+      } catch (err) {
+        logger.warn({ err }, 'Failed to stop monitor UI');
+      }
+    }
+    await activeChannel.disconnect();
     process.exit(0);
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  // Channel callbacks (shared by all channels)
-  const channelOpts = {
-    onMessage: (_chatJid: string, msg: NewMessage) => storeMessage(msg),
-    onChatMetadata: (chatJid: string, timestamp: string, name?: string, channel?: string, isGroup?: boolean) =>
-      storeChatMetadata(chatJid, timestamp, name, channel, isGroup),
-    registeredGroups: () => registeredGroups,
-  };
+  monitor = startMonitorServer({
+    getChannel: () => activeChannel,
+  });
 
-  // Create and connect channels
-  whatsapp = new WhatsAppChannel(channelOpts);
-  channels.push(whatsapp);
-  await whatsapp.connect();
+  // Connect channel
+  await activeChannel.connect();
 
   // Start subsystems (independently of connection handler)
   startSchedulerLoop({
@@ -456,33 +667,26 @@ async function main(): Promise<void> {
     queue,
     onProcess: (groupJid, proc, containerName, groupFolder) => queue.registerProcess(groupJid, proc, containerName, groupFolder),
     sendMessage: async (jid, rawText) => {
-      const channel = findChannel(channels, jid);
-      if (!channel) {
-        console.log(`Warning: no channel owns JID ${jid}, cannot send message`);
-        return;
-      }
       const text = formatOutbound(rawText);
-      if (text) await channel.sendMessage(jid, text);
+      if (text) await sendBotMessage(jid, text);
     },
   });
   startIpcWatcher({
-    sendMessage: (jid, text) => {
-      const channel = findChannel(channels, jid);
-      if (!channel) throw new Error(`No channel for JID: ${jid}`);
-      return channel.sendMessage(jid, text);
-    },
+    sendMessage: (jid, text) => sendBotMessage(jid, text),
     registeredGroups: () => registeredGroups,
     registerGroup,
-    syncGroupMetadata: (force) => whatsapp?.syncGroupMetadata(force) ?? Promise.resolve(),
+    syncGroupMetadata: async (force) => {
+      // 只有 WhatsApp 支持 syncGroupMetadata
+      if (activeChannel instanceof WhatsAppChannel) {
+        await activeChannel.syncGroupMetadata(force);
+      }
+    },
     getAvailableGroups,
     writeGroupsSnapshot: (gf, im, ag, rj) => writeGroupsSnapshot(gf, im, ag, rj),
   });
   queue.setProcessMessagesFn(processGroupMessages);
   recoverPendingMessages();
-  startMessageLoop().catch((err) => {
-    logger.fatal({ err }, 'Message loop crashed unexpectedly');
-    process.exit(1);
-  });
+  startMessageLoop();
 }
 
 // Guard: only run when executed directly, not when imported by tests

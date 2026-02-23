@@ -28,8 +28,20 @@ groups/global/*
 # IDE
 .idea/
 .vscode/
+.codex/
 
 # Skills system (local per-installation state)
 .nanoclaw/
 
 agents-sdk-docs
+
+# Skills
+.claude/skills/
+skills-catalogs/
+
+# Generated files
+wechat-article-content.md
+wechat-article-content.png
+
+# Local research / scratch artifacts
+.dev/

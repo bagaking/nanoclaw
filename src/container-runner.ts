@@ -1,30 +1,168 @@
 /**
  * Container Runner for NanoClaw
- * Spawns agent execution in containers and handles IPC
+ * Spawns agent execution in Apple Container and handles IPC
  */
 import { ChildProcess, exec, spawn } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 import {
+  CONTAINER_CPUS,
   CONTAINER_IMAGE,
   CONTAINER_MAX_OUTPUT_SIZE,
+  CONTAINER_MEMORY,
+  CONTAINER_PIDS_LIMIT,
   CONTAINER_TIMEOUT,
   DATA_DIR,
   GROUPS_DIR,
   IDLE_TIMEOUT,
-  TIMEZONE,
 } from './config.js';
 import { readEnvFile } from './env.js';
-import { resolveGroupFolderPath, resolveGroupIpcPath } from './group-folder.js';
 import { logger } from './logger.js';
-import { CONTAINER_RUNTIME_BIN, readonlyMountArgs, stopContainer } from './container-runtime.js';
 import { validateAdditionalMounts } from './mount-security.js';
 import { RegisteredGroup } from './types.js';
 
 // Sentinel markers for robust output parsing (must match agent-runner)
 const OUTPUT_START_MARKER = '---NANOCLAW_OUTPUT_START---';
 const OUTPUT_END_MARKER = '---NANOCLAW_OUTPUT_END---';
+const LIVE_LOG_MAX_CHARS = 1_000_000;
+
+interface LiveContainerLogState {
+  groupFolder: string;
+  containerName: string;
+  startedAtMs: number;
+  updatedAtMs: number;
+  endedAtMs?: number;
+  exitCode?: number | null;
+  active: boolean;
+  truncated: boolean;
+  content: string;
+  partialStdoutLine: string;
+  partialStderrLine: string;
+}
+
+export interface LiveContainerLogSnapshot {
+  groupFolder: string;
+  containerName: string;
+  startedAt: string;
+  updatedAt: string;
+  endedAt?: string;
+  exitCode?: number | null;
+  active: boolean;
+  truncated: boolean;
+  content: string;
+}
+
+const liveContainerLogs = new Map<string, LiveContainerLogState>();
+
+function appendLiveContent(state: LiveContainerLogState, line: string): void {
+  state.updatedAtMs = Date.now();
+  state.content += line;
+  if (state.content.length <= LIVE_LOG_MAX_CHARS) return;
+  state.content = state.content.slice(-LIVE_LOG_MAX_CHARS);
+  state.truncated = true;
+}
+
+function appendLiveLines(
+  state: LiveContainerLogState,
+  stream: 'stdout' | 'stderr',
+  chunk: string,
+): void {
+  const prev = stream === 'stdout' ? state.partialStdoutLine : state.partialStderrLine;
+  const merged = prev + chunk;
+  const lines = merged.split(/\r?\n/);
+  const pending = lines.pop() || '';
+
+  if (stream === 'stdout') {
+    state.partialStdoutLine = pending;
+  } else {
+    state.partialStderrLine = pending;
+  }
+
+  for (const raw of lines) {
+    if (!raw) continue;
+    if (raw === OUTPUT_START_MARKER || raw === OUTPUT_END_MARKER) continue;
+    appendLiveContent(
+      state,
+      `[${new Date().toISOString()}] [${stream}] ${raw}\n`,
+    );
+  }
+}
+
+function flushLiveLineRemainder(
+  state: LiveContainerLogState,
+  stream: 'stdout' | 'stderr',
+): void {
+  const pending = stream === 'stdout' ? state.partialStdoutLine : state.partialStderrLine;
+  if (stream === 'stdout') {
+    state.partialStdoutLine = '';
+  } else {
+    state.partialStderrLine = '';
+  }
+  if (!pending) return;
+  if (pending === OUTPUT_START_MARKER || pending === OUTPUT_END_MARKER) return;
+  appendLiveContent(
+    state,
+    `[${new Date().toISOString()}] [${stream}] ${pending}\n`,
+  );
+}
+
+function startLiveLog(groupFolder: string, containerName: string): void {
+  liveContainerLogs.set(groupFolder, {
+    groupFolder,
+    containerName,
+    startedAtMs: Date.now(),
+    updatedAtMs: Date.now(),
+    active: true,
+    truncated: false,
+    content: '',
+    partialStdoutLine: '',
+    partialStderrLine: '',
+  });
+}
+
+function finishLiveLog(
+  groupFolder: string,
+  code: number | null,
+): void {
+  const state = liveContainerLogs.get(groupFolder);
+  if (!state) return;
+  flushLiveLineRemainder(state, 'stdout');
+  flushLiveLineRemainder(state, 'stderr');
+  state.active = false;
+  state.exitCode = code;
+  state.endedAtMs = Date.now();
+  state.updatedAtMs = Date.now();
+}
+
+export function getLiveContainerLogSnapshot(
+  groupFolder: string,
+): LiveContainerLogSnapshot | undefined {
+  const state = liveContainerLogs.get(groupFolder);
+  if (!state) return undefined;
+  return {
+    groupFolder: state.groupFolder,
+    containerName: state.containerName,
+    startedAt: new Date(state.startedAtMs).toISOString(),
+    updatedAt: new Date(state.updatedAtMs).toISOString(),
+    endedAt: state.endedAtMs ? new Date(state.endedAtMs).toISOString() : undefined,
+    exitCode: state.exitCode,
+    active: state.active,
+    truncated: state.truncated,
+    content: state.content,
+  };
+}
+
+function getHomeDir(): string {
+  const home = process.env.HOME || os.homedir();
+  if (!home) {
+    throw new Error(
+      'Unable to determine home directory: HOME environment variable is not set and os.homedir() returned empty',
+    );
+  }
+  return home;
+}
 
 export interface ContainerInput {
   prompt: string;
@@ -33,7 +171,6 @@ export interface ContainerInput {
   chatJid: string;
   isMain: boolean;
   isScheduledTask?: boolean;
-  assistantName?: string;
   secrets?: Record<string, string>;
 }
 
@@ -55,37 +192,33 @@ function buildVolumeMounts(
   isMain: boolean,
 ): VolumeMount[] {
   const mounts: VolumeMount[] = [];
+  const homeDir = getHomeDir();
   const projectRoot = process.cwd();
-  const groupDir = resolveGroupFolderPath(group.folder);
 
   if (isMain) {
-    // Main gets the project root read-only. Writable paths the agent needs
-    // (group folder, IPC, .claude/) are mounted separately below.
-    // Read-only prevents the agent from modifying host application code
-    // (src/, dist/, package.json, etc.) which would bypass the sandbox
-    // entirely on next restart.
+    // Main gets the entire project root mounted
     mounts.push({
       hostPath: projectRoot,
       containerPath: '/workspace/project',
-      readonly: true,
+      readonly: false,
     });
 
     // Main also gets its group folder as the working directory
     mounts.push({
-      hostPath: groupDir,
+      hostPath: path.join(GROUPS_DIR, group.folder),
       containerPath: '/workspace/group',
       readonly: false,
     });
   } else {
     // Other groups only get their own folder
     mounts.push({
-      hostPath: groupDir,
+      hostPath: path.join(GROUPS_DIR, group.folder),
       containerPath: '/workspace/group',
       readonly: false,
     });
 
     // Global memory directory (read-only for non-main)
-    // Only directory mounts are supported, not file mounts
+    // Apple Container only supports directory mounts, not file mounts
     const globalDir = path.join(GROUPS_DIR, 'global');
     if (fs.existsSync(globalDir)) {
       mounts.push({
@@ -130,7 +263,12 @@ function buildVolumeMounts(
       const srcDir = path.join(skillsSrc, skillDir);
       if (!fs.statSync(srcDir).isDirectory()) continue;
       const dstDir = path.join(skillsDst, skillDir);
-      fs.cpSync(srcDir, dstDir, { recursive: true });
+      fs.mkdirSync(dstDir, { recursive: true });
+      for (const file of fs.readdirSync(srcDir)) {
+        const srcFile = path.join(srcDir, file);
+        const dstFile = path.join(dstDir, file);
+        fs.copyFileSync(srcFile, dstFile);
+      }
     }
   }
   mounts.push({
@@ -141,7 +279,7 @@ function buildVolumeMounts(
 
   // Per-group IPC namespace: each group gets its own IPC directory
   // This prevents cross-group privilege escalation via IPC
-  const groupIpcDir = resolveGroupIpcPath(group.folder);
+  const groupIpcDir = path.join(DATA_DIR, 'ipc', group.folder);
   fs.mkdirSync(path.join(groupIpcDir, 'messages'), { recursive: true });
   fs.mkdirSync(path.join(groupIpcDir, 'tasks'), { recursive: true });
   fs.mkdirSync(path.join(groupIpcDir, 'input'), { recursive: true });
@@ -151,18 +289,13 @@ function buildVolumeMounts(
     readonly: false,
   });
 
-  // Copy agent-runner source into a per-group writable location so agents
-  // can customize it (add tools, change behavior) without affecting other
-  // groups. Recompiled on container startup via entrypoint.sh.
+  // Mount agent-runner source from host — recompiled on container startup.
+  // Bypasses Apple Container's sticky build cache for code changes.
   const agentRunnerSrc = path.join(projectRoot, 'container', 'agent-runner', 'src');
-  const groupAgentRunnerDir = path.join(DATA_DIR, 'sessions', group.folder, 'agent-runner-src');
-  if (!fs.existsSync(groupAgentRunnerDir) && fs.existsSync(agentRunnerSrc)) {
-    fs.cpSync(agentRunnerSrc, groupAgentRunnerDir, { recursive: true });
-  }
   mounts.push({
-    hostPath: groupAgentRunnerDir,
+    hostPath: agentRunnerSrc,
     containerPath: '/app/src',
-    readonly: false,
+    readonly: true,
   });
 
   // Additional mounts validated against external allowlist (tamper-proof from containers)
@@ -183,31 +316,56 @@ function buildVolumeMounts(
  * Secrets are never written to disk or mounted as files.
  */
 function readSecrets(): Record<string, string> {
-  return readEnvFile(['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY']);
+  const secrets = readEnvFile([
+    'CLAUDE_CODE_OAUTH_TOKEN',
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_BASE_URL',
+  ]);
+
+  // Fallback: read from ~/.claude/settings.json if .env is incomplete.
+  const settingsPath = path.join(getHomeDir(), '.claude', 'settings.json');
+  try {
+    if (fs.existsSync(settingsPath)) {
+      const settingsContent = fs.readFileSync(settingsPath, 'utf-8');
+      const settings = JSON.parse(settingsContent);
+      if (settings.env) {
+        if (settings.env.ANTHROPIC_API_KEY && !secrets.ANTHROPIC_API_KEY) {
+          secrets.ANTHROPIC_API_KEY = settings.env.ANTHROPIC_API_KEY;
+        }
+        if (settings.env.CLAUDE_CODE_OAUTH_TOKEN && !secrets.CLAUDE_CODE_OAUTH_TOKEN) {
+          secrets.CLAUDE_CODE_OAUTH_TOKEN = settings.env.CLAUDE_CODE_OAUTH_TOKEN;
+        }
+        if (settings.env.ANTHROPIC_BASE_URL) {
+          secrets.ANTHROPIC_BASE_URL = settings.env.ANTHROPIC_BASE_URL;
+        }
+      }
+    }
+  } catch (error) {
+    logger.warn({ error }, 'Failed to read settings from ~/.claude/settings.json');
+  }
+
+  return secrets;
 }
 
 function buildContainerArgs(mounts: VolumeMount[], containerName: string): string[] {
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
 
-  // Pass host timezone so container's local time matches the user's
-  args.push('-e', `TZ=${TIMEZONE}`);
-
-  // Run as host user so bind-mounted files are accessible.
-  // Skip when running as root (uid 0), as the container's node user (uid 1000),
-  // or when getuid is unavailable (native Windows without WSL).
-  const hostUid = process.getuid?.();
-  const hostGid = process.getgid?.();
-  if (hostUid != null && hostUid !== 0 && hostUid !== 1000) {
-    args.push('--user', `${hostUid}:${hostGid}`);
-    args.push('-e', 'HOME=/home/node');
+  if (CONTAINER_CPUS) {
+    args.push('--cpus', CONTAINER_CPUS);
+  }
+  if (CONTAINER_MEMORY) {
+    args.push('--memory', CONTAINER_MEMORY);
+  }
+  if (CONTAINER_PIDS_LIMIT > 0) {
+    args.push('--pids-limit', String(CONTAINER_PIDS_LIMIT));
   }
 
+  // Docker: --mount syntax works for both readonly and read-write
   for (const mount of mounts) {
-    if (mount.readonly) {
-      args.push(...readonlyMountArgs(mount.hostPath, mount.containerPath));
-    } else {
-      args.push('-v', `${mount.hostPath}:${mount.containerPath}`);
-    }
+    args.push(
+      '--mount',
+      `type=bind,source=${mount.hostPath},target=${mount.containerPath},readonly=${mount.readonly}`,
+    );
   }
 
   args.push(CONTAINER_IMAGE);
@@ -223,7 +381,7 @@ export async function runContainerAgent(
 ): Promise<ContainerOutput> {
   const startTime = Date.now();
 
-  const groupDir = resolveGroupFolderPath(group.folder);
+  const groupDir = path.join(GROUPS_DIR, group.folder);
   fs.mkdirSync(groupDir, { recursive: true });
 
   const mounts = buildVolumeMounts(group, input.isMain);
@@ -254,14 +412,28 @@ export async function runContainerAgent(
     'Spawning container agent',
   );
 
-  const logsDir = path.join(groupDir, 'logs');
+  const logsDir = path.join(GROUPS_DIR, group.folder, 'logs');
   fs.mkdirSync(logsDir, { recursive: true });
 
+  const DEFAULT_LOG_TAIL_CHARS = 200_000;
+  const tail = (value: string): { content: string; truncated: boolean; totalChars: number } => {
+    if (!value) return { content: '', truncated: false, totalChars: 0 };
+    if (value.length <= DEFAULT_LOG_TAIL_CHARS) {
+      return { content: value, truncated: false, totalChars: value.length };
+    }
+    return {
+      content: value.slice(-DEFAULT_LOG_TAIL_CHARS),
+      truncated: true,
+      totalChars: value.length,
+    };
+  };
+
   return new Promise((resolve) => {
-    const container = spawn(CONTAINER_RUNTIME_BIN, containerArgs, {
+    const container = spawn('docker', containerArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    startLiveLog(group.folder, containerName);
     onProcess(container, containerName);
 
     let stdout = '';
@@ -283,6 +455,8 @@ export async function runContainerAgent(
 
     container.stdout.on('data', (data) => {
       const chunk = data.toString();
+      const liveState = liveContainerLogs.get(group.folder);
+      if (liveState) appendLiveLines(liveState, 'stdout', chunk);
 
       // Always accumulate for logging
       if (!stdoutTruncated) {
@@ -335,6 +509,8 @@ export async function runContainerAgent(
 
     container.stderr.on('data', (data) => {
       const chunk = data.toString();
+      const liveState = liveContainerLogs.get(group.folder);
+      if (liveState) appendLiveLines(liveState, 'stderr', chunk);
       const lines = chunk.trim().split('\n');
       for (const line of lines) {
         if (line) logger.debug({ container: group.folder }, line);
@@ -365,7 +541,7 @@ export async function runContainerAgent(
     const killOnTimeout = () => {
       timedOut = true;
       logger.error({ group: group.name, containerName }, 'Container timeout, stopping gracefully');
-      exec(stopContainer(containerName), { timeout: 15000 }, (err) => {
+      exec(`docker stop ${containerName}`, { timeout: 15000 }, (err) => {
         if (err) {
           logger.warn({ group: group.name, containerName, err }, 'Graceful stop failed, force killing');
           container.kill('SIGKILL');
@@ -382,21 +558,78 @@ export async function runContainerAgent(
     };
 
     container.on('close', (code) => {
+      finishLiveLog(group.folder, code);
       clearTimeout(timeout);
       const duration = Date.now() - startTime;
 
       if (timedOut) {
         const ts = new Date().toISOString().replace(/[:.]/g, '-');
         const timeoutLog = path.join(logsDir, `container-${ts}.log`);
-        fs.writeFileSync(timeoutLog, [
+        const isVerbose =
+          process.env.LOG_LEVEL === 'debug' || process.env.LOG_LEVEL === 'trace';
+        const stderrTail = tail(stderr);
+        const stdoutTail = tail(stdout);
+
+        const lines = [
           `=== Container Run Log (TIMEOUT) ===`,
           `Timestamp: ${new Date().toISOString()}`,
           `Group: ${group.name}`,
+          `IsMain: ${input.isMain}`,
           `Container: ${containerName}`,
           `Duration: ${duration}ms`,
           `Exit Code: ${code}`,
           `Had Streaming Output: ${hadStreamingOutput}`,
-        ].join('\n'));
+          `Stdout Truncated: ${stdoutTruncated}`,
+          `Stderr Truncated: ${stderrTruncated}`,
+          ``,
+        ];
+
+        if (isVerbose) {
+          lines.push(
+            `=== Input ===`,
+            JSON.stringify(input, null, 2),
+            ``,
+            `=== Container Args ===`,
+            containerArgs.join(' '),
+            ``,
+            `=== Mounts ===`,
+            mounts
+              .map(
+                (m) =>
+                  `${m.hostPath} -> ${m.containerPath}${m.readonly ? ' (ro)' : ''}`,
+              )
+              .join('\n'),
+            ``,
+            `=== Stderr${stderrTruncated ? ' (TRUNCATED)' : ''} ===`,
+            stderr,
+            ``,
+            `=== Stdout${stdoutTruncated ? ' (TRUNCATED)' : ''} ===`,
+            stdout,
+          );
+        } else {
+          lines.push(
+            `=== Input Summary ===`,
+            `Prompt length: ${input.prompt.length} chars`,
+            `Session ID: ${input.sessionId || 'new'}`,
+            ``,
+            `=== Mounts ===`,
+            mounts
+              .map((m) => `${m.containerPath}${m.readonly ? ' (ro)' : ''}`)
+              .join('\n'),
+            ``,
+            `=== Stderr Tail${stderrTail.truncated ? ' (TRUNCATED)' : ''} ===`,
+            stderrTail.truncated
+              ? `[... ${stderrTail.totalChars - stderrTail.content.length} chars omitted ...]\n${stderrTail.content}`
+              : stderrTail.content,
+            ``,
+            `=== Stdout Tail${stdoutTail.truncated ? ' (TRUNCATED)' : ''} ===`,
+            stdoutTail.truncated
+              ? `[... ${stdoutTail.totalChars - stdoutTail.content.length} chars omitted ...]\n${stdoutTail.content}`
+              : stdoutTail.content,
+          );
+        }
+
+        fs.writeFileSync(timeoutLog, lines.join('\n'));
 
         // Timeout after output = idle cleanup, not failure.
         // The agent already sent its response; this is just the
@@ -432,6 +665,8 @@ export async function runContainerAgent(
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const logFile = path.join(logsDir, `container-${timestamp}.log`);
       const isVerbose = process.env.LOG_LEVEL === 'debug' || process.env.LOG_LEVEL === 'trace';
+      const stderrTail = tail(stderr);
+      const stdoutTail = tail(stdout);
 
       const logLines = [
         `=== Container Run Log ===`,
@@ -479,6 +714,16 @@ export async function runContainerAgent(
           mounts
             .map((m) => `${m.containerPath}${m.readonly ? ' (ro)' : ''}`)
             .join('\n'),
+          ``,
+          `=== Stderr Tail${stderrTail.truncated ? ' (TRUNCATED)' : ''} ===`,
+          stderrTail.truncated
+            ? `[... ${stderrTail.totalChars - stderrTail.content.length} chars omitted ...]\n${stderrTail.content}`
+            : stderrTail.content,
+          ``,
+          `=== Stdout Tail${stdoutTail.truncated ? ' (TRUNCATED)' : ''} ===`,
+          stdoutTail.truncated
+            ? `[... ${stdoutTail.totalChars - stdoutTail.content.length} chars omitted ...]\n${stdoutTail.content}`
+            : stdoutTail.content,
           ``,
         );
       }
@@ -573,6 +818,7 @@ export async function runContainerAgent(
     });
 
     container.on('error', (err) => {
+      finishLiveLog(group.folder, null);
       clearTimeout(timeout);
       logger.error({ group: group.name, containerName, error: err }, 'Container spawn error');
       resolve({
@@ -598,7 +844,7 @@ export function writeTasksSnapshot(
   }>,
 ): void {
   // Write filtered tasks to the group's IPC directory
-  const groupIpcDir = resolveGroupIpcPath(groupFolder);
+  const groupIpcDir = path.join(DATA_DIR, 'ipc', groupFolder);
   fs.mkdirSync(groupIpcDir, { recursive: true });
 
   // Main sees all tasks, others only see their own
@@ -628,7 +874,7 @@ export function writeGroupsSnapshot(
   groups: AvailableGroup[],
   registeredJids: Set<string>,
 ): void {
-  const groupIpcDir = resolveGroupIpcPath(groupFolder);
+  const groupIpcDir = path.join(DATA_DIR, 'ipc', groupFolder);
   fs.mkdirSync(groupIpcDir, { recursive: true });
 
   // Main sees all groups; others see nothing (they can't activate groups)

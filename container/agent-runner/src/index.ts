@@ -118,6 +118,176 @@ function log(message: string): void {
   console.error(`[agent-runner] ${message}`);
 }
 
+interface UsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+  webSearchRequests: number;
+  totalTokens: number;
+  costUSD?: number;
+}
+
+function toNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function summarizeTextContent(content: unknown): { chars: number; blocks: number; tools: number } {
+  if (typeof content === 'string') {
+    return { chars: content.length, blocks: 1, tools: 0 };
+  }
+  if (!Array.isArray(content)) {
+    return { chars: 0, blocks: 0, tools: 0 };
+  }
+
+  let chars = 0;
+  let blocks = 0;
+  let tools = 0;
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    blocks += 1;
+    const record = block as Record<string, unknown>;
+    const type = typeof record.type === 'string' ? record.type : '';
+    if (type === 'text' && typeof record.text === 'string') {
+      chars += record.text.length;
+    }
+    if (type === 'tool_use') {
+      tools += 1;
+    }
+  }
+  return { chars, blocks, tools };
+}
+
+function sanitizePreview(text: string): string {
+  return text
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function previewFromContent(content: unknown, maxChars = 1000): string {
+  if (typeof content === 'string') {
+    return sanitizePreview(content).slice(0, maxChars);
+  }
+  if (!Array.isArray(content)) return '';
+
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    const record = block as Record<string, unknown>;
+    if (record.type === 'text' && typeof record.text === 'string') {
+      const cleaned = sanitizePreview(record.text);
+      if (cleaned) parts.push(cleaned);
+    }
+  }
+
+  return parts.join(' ').slice(0, maxChars);
+}
+
+function extractUsage(candidate: unknown): UsageSummary | undefined {
+  if (!candidate || typeof candidate !== 'object') return undefined;
+  const usage = candidate as Record<string, unknown>;
+  const inputTokens = toNumber(usage.inputTokens);
+  const outputTokens = toNumber(usage.outputTokens);
+  const cacheReadInputTokens = toNumber(usage.cacheReadInputTokens);
+  const cacheCreationInputTokens = toNumber(usage.cacheCreationInputTokens);
+  const webSearchRequests = toNumber(usage.webSearchRequests);
+  const totalTokens =
+    inputTokens +
+    outputTokens +
+    cacheReadInputTokens +
+    cacheCreationInputTokens;
+
+  if (
+    totalTokens === 0 &&
+    webSearchRequests === 0 &&
+    !('inputTokens' in usage) &&
+    !('outputTokens' in usage)
+  ) {
+    return undefined;
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens,
+    webSearchRequests,
+    totalTokens,
+    costUSD: typeof usage.costUSD === 'number'
+      ? usage.costUSD
+      : typeof usage.total_cost_usd === 'number'
+        ? usage.total_cost_usd
+        : undefined,
+  };
+}
+
+function findMessageUsage(message: unknown): UsageSummary | undefined {
+  if (!message || typeof message !== 'object') return undefined;
+  const record = message as Record<string, unknown>;
+  const usage =
+    extractUsage(record.usage) ||
+    extractUsage(record.modelUsage) ||
+    extractUsage(record.resultUsage) ||
+    extractUsage(record.metrics) ||
+    extractUsage(record.token_usage);
+  if (!usage) return undefined;
+  if (usage.costUSD === undefined && typeof record.total_cost_usd === 'number') {
+    usage.costUSD = record.total_cost_usd;
+  }
+  return usage;
+}
+
+function formatUsageInline(usage: UsageSummary): string {
+  const cost = usage.costUSD !== undefined ? `, cost=$${usage.costUSD.toFixed(4)}` : '';
+  return `in=${usage.inputTokens}, out=${usage.outputTokens}, cache_r=${usage.cacheReadInputTokens}, cache_w=${usage.cacheCreationInputTokens}, total=${usage.totalTokens}, web=${usage.webSearchRequests}${cost}`;
+}
+
+function summarizeMessage(message: unknown): string {
+  if (!message || typeof message !== 'object') return '';
+  const record = message as Record<string, unknown>;
+  const type = typeof record.type === 'string' ? record.type : '';
+
+  if (type === 'assistant') {
+    const contentStats = summarizeTextContent((record.message as { content?: unknown } | undefined)?.content);
+    const assistantUuid = typeof record.uuid === 'string' ? ` uuid=${record.uuid}` : '';
+    return `assistant(chars=${contentStats.chars}, blocks=${contentStats.blocks}, tools=${contentStats.tools})${assistantUuid}`;
+  }
+
+  if (type === 'user') {
+    const contentStats = summarizeTextContent((record.message as { content?: unknown } | undefined)?.content);
+    return `user(chars=${contentStats.chars}, blocks=${contentStats.blocks})`;
+  }
+
+  if (type === 'result') {
+    const subtype = typeof record.subtype === 'string' ? record.subtype : 'unknown';
+    const resultText = typeof record.result === 'string' ? record.result : '';
+    const resultLen = resultText.length;
+    return `result(subtype=${subtype}, text_chars=${resultLen})`;
+  }
+
+  if (type === 'system') {
+    const subtype = typeof record.subtype === 'string' ? record.subtype : 'unknown';
+    return `system(subtype=${subtype})`;
+  }
+
+  return '';
+}
+
+function getMessagePreview(message: unknown): string {
+  if (!message || typeof message !== 'object') return '';
+  const record = message as Record<string, unknown>;
+  const type = typeof record.type === 'string' ? record.type : '';
+
+  if (type === 'assistant' || type === 'user') {
+    return previewFromContent((record.message as { content?: unknown } | undefined)?.content);
+  }
+  if (type === 'result' && typeof record.result === 'string') {
+    return sanitizePreview(record.result).slice(0, 1000);
+  }
+
+  return '';
+}
+
 function getSessionSummary(sessionId: string, transcriptPath: string): string | null {
   const projectDir = path.dirname(transcriptPath);
   const indexPath = path.join(projectDir, 'sessions-index.json');
@@ -457,7 +627,15 @@ async function runQuery(
   })) {
     messageCount++;
     const msgType = message.type === 'system' ? `system/${(message as { subtype?: string }).subtype}` : message.type;
-    log(`[msg #${messageCount}] type=${msgType}`);
+    const summary = summarizeMessage(message);
+    const preview = getMessagePreview(message);
+    const usage = findMessageUsage(message);
+    const summaryPart = summary ? ` ${summary}` : '';
+    const usagePart = usage ? ` usage(${formatUsageInline(usage)})` : '';
+    log(`[msg #${messageCount}] type=${msgType}${summaryPart}${usagePart}`);
+    if (preview) {
+      log(`[msg #${messageCount} detail] ${preview}`);
+    }
 
     if (message.type === 'assistant' && 'uuid' in message) {
       lastAssistantUuid = (message as { uuid: string }).uuid;
@@ -476,7 +654,9 @@ async function runQuery(
     if (message.type === 'result') {
       resultCount++;
       const textResult = 'result' in message ? (message as { result?: string }).result : null;
-      log(`Result #${resultCount}: subtype=${message.subtype}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
+      const fallbackUsage = extractUsage((message as Record<string, unknown>).usage);
+      const resultUsagePart = fallbackUsage ? ` usage(${formatUsageInline(fallbackUsage)})` : '';
+      log(`Result #${resultCount}: subtype=${message.subtype}${resultUsagePart}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
       writeOutput({
         status: 'success',
         result: textResult || null,

@@ -331,6 +331,46 @@ export function getMessagesSince(
     .all(chatJid, sinceTimestamp, `${botPrefix}:%`) as NewMessage[];
 }
 
+export interface StoredMessage extends NewMessage {
+  is_from_me: boolean;
+  is_bot_message: boolean;
+}
+
+/**
+ * Get recent messages for a chat (includes bot messages).
+ * Returns messages in chronological order.
+ */
+export function getRecentMessages(
+  chatJid: string,
+  limit = 200,
+): StoredMessage[] {
+  const boundedLimit = Math.max(1, Math.min(limit, 1000));
+  const rows = db
+    .prepare(
+      `
+    SELECT id, chat_jid, sender, sender_name, content, timestamp, is_from_me, is_bot_message
+    FROM messages
+    WHERE chat_jid = ?
+    ORDER BY timestamp DESC
+    LIMIT ?
+  `,
+    )
+    .all(chatJid, boundedLimit) as Array<
+    Omit<StoredMessage, 'is_from_me' | 'is_bot_message'> & {
+      is_from_me: number;
+      is_bot_message: number;
+    }
+  >;
+
+  return rows
+    .map((row) => ({
+      ...row,
+      is_from_me: row.is_from_me === 1,
+      is_bot_message: row.is_bot_message === 1,
+    }))
+    .reverse();
+}
+
 export function createTask(
   task: Omit<ScheduledTask, 'last_run' | 'last_result'>,
 ): void {
