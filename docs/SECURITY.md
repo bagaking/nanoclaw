@@ -50,6 +50,8 @@ Each group has isolated Claude sessions at `data/sessions/{group}/.claude/`:
 - Groups cannot see other groups' conversation history
 - Session data includes full message history and file contents read
 - Prevents cross-group information disclosure
+- Main local skills are shared at `groups/main/skills/` and mounted to `/home/node/.claude/skills`
+- Global skills are shared at `groups/global/skills/` and mounted read-only to `/home/node/.claude/_global_skills`
 
 ### 4. IPC Authorization
 

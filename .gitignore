@@ -17,6 +17,14 @@ groups/main/*
 groups/global/*
 !groups/main/CLAUDE.md
 !groups/global/CLAUDE.md
+!groups/global/skills/
+!groups/global/skills/**
+# Keep global skills repo-friendly (no local deps/secrets)
+groups/global/skills/**/node_modules/
+groups/global/skills/**/.env
+groups/global/skills/**/.env.*
+groups/global/skills/**/config.yaml
+groups/global/skills/**/config.yml
 
 # Secrets
 *.keys.json

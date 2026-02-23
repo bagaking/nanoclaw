@@ -52,9 +52,13 @@ A personal Claude assistant accessible via WhatsApp, with persistent memory per 
 │  │                                                                │   │
 │  │  Working directory: /workspace/group (mounted from host)       │   │
 │  │  Volume mounts:                                                │   │
-│  │    • groups/{name}/ → /workspace/group                         │   │
+│  │    • groups/{name}/ → /workspace/group (non-main)              │   │
+│  │    • data/sessions/main/workspace/ → /workspace/group (main)   │   │
 │  │    • groups/global/ → /workspace/global/ (non-main only)        │   │
 │  │    • data/sessions/{group}/.claude/ → /home/node/.claude/      │   │
+│  │    • groups/main/skills/ → /home/node/.claude/skills/ (main)   │   │
+│  │    • groups/global/skills/ → /home/node/.claude/_global_skills │   │
+│  │      (read-only, all groups)                                    │   │
 │  │    • Additional dirs → /workspace/extra/*                      │   │
 │  │                                                                │   │
 │  │  Tools (all groups):                                           │   │
@@ -141,27 +145,27 @@ nanoclaw/
 │
 ├── groups/
 │   ├── CLAUDE.md                  # Global memory (all groups read this)
+│   ├── skills/                    # Global read-only skills source (mounted into every group)
 │   ├── main/                      # Self-chat (main control channel)
 │   │   ├── CLAUDE.md              # Main channel memory
-│   │   └── logs/                  # Task execution logs
+│   │   ├── skills/                # Main local shared skills (SSOT for main)
 │   └── {Group Name}/              # Per-group folders (created on registration)
 │       ├── CLAUDE.md              # Group-specific memory
-│       ├── logs/                  # Task logs for this group
-│       └── *.md                   # Files created by the agent
+│       └── ...                    # Optional group-specific files
 │
 ├── store/                         # Local data (gitignored)
 │   ├── auth/                      # WhatsApp authentication state
 │   └── messages.db                # SQLite database (messages, chats, scheduled_tasks, task_run_logs, registered_groups, sessions, router_state)
 │
 ├── data/                          # Application state (gitignored)
-│   ├── sessions/                  # Per-group session data (.claude/ dirs with JSONL transcripts)
+│   ├── sessions/                  # Per-group session data (.claude/ dirs with JSONL transcripts; per-group workspace/logs live here)
 │   ├── env/env                    # Copy of .env for container mounting
 │   └── ipc/                       # Container IPC (messages/, tasks/)
 │
 ├── logs/                          # Runtime logs (gitignored)
 │   ├── nanoclaw.log               # Host stdout
 │   └── nanoclaw.error.log         # Host stderr
-│   # Note: Per-container logs are in groups/{folder}/logs/container-*.log
+│   # Note: Per-container logs are in data/sessions/{folder}/logs/container-*.log
 │
 └── launchd/
     └── com.nanoclaw.plist         # macOS service configuration

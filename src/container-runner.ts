@@ -187,15 +187,240 @@ interface VolumeMount {
   readonly: boolean;
 }
 
+interface SkillSyncResult {
+  copied: string[];
+  merged: string[];
+  failed: string[];
+}
+
+interface GlobalSkillLinkResult {
+  linked: string[];
+  skipped: string[];
+  removed: string[];
+  failed: string[];
+}
+
+interface MainWorkspaceReconcileResult {
+  moved: string[];
+  merged: string[];
+  failed: string[];
+}
+
+function syncSkillsDirectory(
+  sourceDir: string,
+  targetDir: string,
+): SkillSyncResult {
+  const result: SkillSyncResult = {
+    copied: [],
+    merged: [],
+    failed: [],
+  };
+  if (!fs.existsSync(sourceDir)) return result;
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  for (const skillName of fs.readdirSync(sourceDir)) {
+    const sourceSkillDir = path.join(sourceDir, skillName);
+    let sourceStat: fs.Stats;
+    try {
+      sourceStat = fs.statSync(sourceSkillDir);
+    } catch {
+      continue;
+    }
+    if (!sourceStat.isDirectory()) continue;
+
+    const targetSkillDir = path.join(targetDir, skillName);
+    const existed = fs.existsSync(targetSkillDir);
+    try {
+      fs.cpSync(sourceSkillDir, targetSkillDir, {
+        recursive: true,
+        force: false,
+        errorOnExist: false,
+      });
+      if (existed) {
+        result.merged.push(skillName);
+      } else {
+        result.copied.push(skillName);
+      }
+    } catch {
+      result.failed.push(skillName);
+    }
+  }
+
+  return result;
+}
+
+function reconcileMainWorkspaceLayout(
+  mainGroupDir: string,
+  mainWorkspaceDir: string,
+  mainLogsDir: string,
+): MainWorkspaceReconcileResult {
+  const result: MainWorkspaceReconcileResult = {
+    moved: [],
+    merged: [],
+    failed: [],
+  };
+
+  fs.mkdirSync(mainWorkspaceDir, { recursive: true });
+  fs.mkdirSync(mainLogsDir, { recursive: true });
+  if (!fs.existsSync(mainGroupDir)) return result;
+
+  const keepInMain = new Set(['CLAUDE.md', 'skills']);
+
+  for (const entry of fs.readdirSync(mainGroupDir)) {
+    if (keepInMain.has(entry)) continue;
+    const srcPath = path.join(mainGroupDir, entry);
+    const destinationPath =
+      entry === 'logs' ? mainLogsDir : path.join(mainWorkspaceDir, entry);
+
+    try {
+      if (!fs.existsSync(destinationPath)) {
+        fs.renameSync(srcPath, destinationPath);
+        result.moved.push(entry);
+        continue;
+      }
+
+      const srcStat = fs.lstatSync(srcPath);
+      const dstStat = fs.lstatSync(destinationPath);
+
+      if (srcStat.isDirectory() && dstStat.isDirectory()) {
+        fs.cpSync(srcPath, destinationPath, { recursive: true, force: true });
+        fs.rmSync(srcPath, { recursive: true, force: true });
+        result.merged.push(entry);
+        continue;
+      }
+
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const relocated = `${entry}.migrated-${stamp}`;
+      fs.renameSync(srcPath, path.join(mainWorkspaceDir, relocated));
+      result.merged.push(`${entry} -> ${relocated}`);
+    } catch {
+      result.failed.push(entry);
+    }
+  }
+
+  return result;
+}
+
+function reconcileGlobalSkillLinks(
+  localSkillsDir: string,
+  globalSkillsDir: string,
+): GlobalSkillLinkResult {
+  const result: GlobalSkillLinkResult = {
+    linked: [],
+    skipped: [],
+    removed: [],
+    failed: [],
+  };
+
+  fs.mkdirSync(localSkillsDir, { recursive: true });
+  if (!fs.existsSync(globalSkillsDir)) return result;
+
+  const relativeTargetPrefix = '../_global_skills/';
+  const absoluteTargetPrefix = '/home/node/.claude/_global_skills/';
+  const globalSkillNames = new Set<string>();
+
+  const normalizeReadlinkTarget = (target: string): string =>
+    target.replace(/\\/g, '/');
+
+  const getGlobalSkillNameFromTarget = (target: string): string | undefined => {
+    if (target.startsWith(relativeTargetPrefix)) {
+      return target.slice(relativeTargetPrefix.length).split('/')[0];
+    }
+    if (target.startsWith(absoluteTargetPrefix)) {
+      return target.slice(absoluteTargetPrefix.length).split('/')[0];
+    }
+    return undefined;
+  };
+
+  for (const skillName of fs.readdirSync(globalSkillsDir)) {
+    const globalSkillPath = path.join(globalSkillsDir, skillName);
+    let globalSkillStat: fs.Stats;
+    try {
+      globalSkillStat = fs.statSync(globalSkillPath);
+    } catch {
+      continue;
+    }
+    if (!globalSkillStat.isDirectory()) continue;
+    globalSkillNames.add(skillName);
+
+    const localSkillPath = path.join(localSkillsDir, skillName);
+    let localSkillStat: fs.Stats | undefined;
+    try {
+      localSkillStat = fs.lstatSync(localSkillPath);
+    } catch {
+      localSkillStat = undefined;
+    }
+
+    if (localSkillStat) {
+      // Local skill exists (either custom dir or existing link): local wins.
+      result.skipped.push(skillName);
+      continue;
+    }
+
+    try {
+      fs.symlinkSync(`${relativeTargetPrefix}${skillName}`, localSkillPath, 'dir');
+      result.linked.push(skillName);
+    } catch {
+      result.failed.push(skillName);
+    }
+  }
+
+  // Remove stale links previously generated by this reconciler.
+  for (const entry of fs.readdirSync(localSkillsDir)) {
+    const localSkillPath = path.join(localSkillsDir, entry);
+    let localSkillStat: fs.Stats;
+    try {
+      localSkillStat = fs.lstatSync(localSkillPath);
+    } catch {
+      continue;
+    }
+    if (!localSkillStat.isSymbolicLink()) continue;
+
+    let target: string;
+    try {
+      target = normalizeReadlinkTarget(fs.readlinkSync(localSkillPath));
+    } catch {
+      continue;
+    }
+
+    const linkedSkillName = getGlobalSkillNameFromTarget(target);
+    if (!linkedSkillName) continue;
+    if (globalSkillNames.has(linkedSkillName)) continue;
+
+    try {
+      fs.unlinkSync(localSkillPath);
+      result.removed.push(entry);
+    } catch {
+      result.failed.push(entry);
+    }
+  }
+
+  return result;
+}
+
 function buildVolumeMounts(
   group: RegisteredGroup,
   isMain: boolean,
 ): VolumeMount[] {
   const mounts: VolumeMount[] = [];
-  const homeDir = getHomeDir();
   const projectRoot = process.cwd();
+  const groupDir = path.join(GROUPS_DIR, group.folder);
+  const mainWorkspaceDir = path.join(DATA_DIR, 'sessions', group.folder, 'workspace');
+  const mainLogsDir = path.join(DATA_DIR, 'sessions', group.folder, 'logs');
 
   if (isMain) {
+    // Keep groups/main clean: only CLAUDE.md + skills stay there.
+    // All other runtime/user files live under data/sessions/main/workspace.
+    const layout = reconcileMainWorkspaceLayout(groupDir, mainWorkspaceDir, mainLogsDir);
+    if (layout.moved.length > 0 || layout.merged.length > 0 || layout.failed.length > 0) {
+      logger.info({
+        group: group.name,
+        moved: layout.moved,
+        merged: layout.merged,
+        failed: layout.failed,
+      }, 'Reconciled main workspace layout');
+    }
+
     // Main gets the entire project root mounted
     mounts.push({
       hostPath: projectRoot,
@@ -203,16 +428,16 @@ function buildVolumeMounts(
       readonly: false,
     });
 
-    // Main also gets its group folder as the working directory
+    // Main workspace is session-scoped; persistent config stays in groups/main.
     mounts.push({
-      hostPath: path.join(GROUPS_DIR, group.folder),
+      hostPath: mainWorkspaceDir,
       containerPath: '/workspace/group',
       readonly: false,
     });
   } else {
     // Other groups only get their own folder
     mounts.push({
-      hostPath: path.join(GROUPS_DIR, group.folder),
+      hostPath: groupDir,
       containerPath: '/workspace/group',
       readonly: false,
     });
@@ -255,26 +480,90 @@ function buildVolumeMounts(
     }, null, 2) + '\n');
   }
 
-  // Sync skills from container/skills/ into each group's .claude/skills/
-  const skillsSrc = path.join(process.cwd(), 'container', 'skills');
-  const skillsDst = path.join(groupSessionsDir, 'skills');
-  if (fs.existsSync(skillsSrc)) {
-    for (const skillDir of fs.readdirSync(skillsSrc)) {
-      const srcDir = path.join(skillsSrc, skillDir);
-      if (!fs.statSync(srcDir).isDirectory()) continue;
-      const dstDir = path.join(skillsDst, skillDir);
-      fs.mkdirSync(dstDir, { recursive: true });
-      for (const file of fs.readdirSync(srcDir)) {
-        const srcFile = path.join(srcDir, file);
-        const dstFile = path.join(dstDir, file);
-        fs.copyFileSync(srcFile, dstFile);
+  const builtinSkillsDir = path.join(process.cwd(), 'container', 'skills');
+  const sessionSkillsDir = path.join(groupSessionsDir, 'skills');
+  const globalSkillsDir = path.join(GROUPS_DIR, 'global', 'skills');
+  fs.mkdirSync(globalSkillsDir, { recursive: true });
+  let mainSharedSkillsDir: string | undefined;
+  let localSkillsDir = sessionSkillsDir;
+
+  if (isMain) {
+    // Main skill SSOT: /workspace/project/groups/main/skills (host: groups/main/skills)
+    // Runtime still reads /home/node/.claude/skills via an explicit bind mount.
+    mainSharedSkillsDir = path.join(GROUPS_DIR, group.folder, 'skills');
+    fs.mkdirSync(mainSharedSkillsDir, { recursive: true });
+    localSkillsDir = mainSharedSkillsDir;
+
+    // One-time migration from legacy per-session skills into shared main skills.
+    const migrationMarker = path.join(
+      mainSharedSkillsDir,
+      '.legacy-session-skills-migrated',
+    );
+    if (!fs.existsSync(migrationMarker)) {
+      const migrated = syncSkillsDirectory(sessionSkillsDir, mainSharedSkillsDir);
+      if (migrated.copied.length > 0 || migrated.failed.length > 0) {
+        logger.info({
+          group: group.name,
+          copied: migrated.copied,
+          failed: migrated.failed,
+        }, 'Migrated legacy session skills to main shared skills');
+      }
+      if (migrated.failed.length === 0) {
+        fs.writeFileSync(
+          migrationMarker,
+          `${new Date().toISOString()}\n`,
+          'utf-8',
+        );
       }
     }
+
+    // Seed built-in skills without overwriting user-installed/edited skills.
+    const seeded = syncSkillsDirectory(builtinSkillsDir, localSkillsDir);
+    if (seeded.copied.length > 0 || seeded.failed.length > 0) {
+      logger.info({
+        group: group.name,
+        copied: seeded.copied,
+        failed: seeded.failed,
+      }, 'Seeded built-in skills into main shared skills');
+    }
+  } else {
+    // Non-main groups keep isolated per-group skill directories under session storage.
+    const seeded = syncSkillsDirectory(builtinSkillsDir, sessionSkillsDir);
+    if (seeded.copied.length > 0 || seeded.failed.length > 0) {
+      logger.info({
+        group: group.name,
+        copied: seeded.copied,
+        failed: seeded.failed,
+      }, 'Seeded built-in skills into group session skills');
+    }
   }
+
+  const linked = reconcileGlobalSkillLinks(localSkillsDir, globalSkillsDir);
+  if (linked.linked.length > 0 || linked.removed.length > 0 || linked.failed.length > 0) {
+    logger.info({
+      group: group.name,
+      linked: linked.linked,
+      removed: linked.removed,
+      failed: linked.failed,
+    }, 'Reconciled global read-only skills into local skills view');
+  }
+
   mounts.push({
     hostPath: groupSessionsDir,
     containerPath: '/home/node/.claude',
     readonly: false,
+  });
+  if (mainSharedSkillsDir) {
+    mounts.push({
+      hostPath: mainSharedSkillsDir,
+      containerPath: '/home/node/.claude/skills',
+      readonly: false,
+    });
+  }
+  mounts.push({
+    hostPath: globalSkillsDir,
+    containerPath: '/home/node/.claude/_global_skills',
+    readonly: true,
   });
 
   // Per-group IPC namespace: each group gets its own IPC directory
@@ -335,7 +624,7 @@ function readSecrets(): Record<string, string> {
         if (settings.env.CLAUDE_CODE_OAUTH_TOKEN && !secrets.CLAUDE_CODE_OAUTH_TOKEN) {
           secrets.CLAUDE_CODE_OAUTH_TOKEN = settings.env.CLAUDE_CODE_OAUTH_TOKEN;
         }
-        if (settings.env.ANTHROPIC_BASE_URL) {
+        if (settings.env.ANTHROPIC_BASE_URL && !secrets.ANTHROPIC_BASE_URL) {
           secrets.ANTHROPIC_BASE_URL = settings.env.ANTHROPIC_BASE_URL;
         }
       }
@@ -412,7 +701,7 @@ export async function runContainerAgent(
     'Spawning container agent',
   );
 
-  const logsDir = path.join(GROUPS_DIR, group.folder, 'logs');
+  const logsDir = path.join(DATA_DIR, 'sessions', group.folder, 'logs');
   fs.mkdirSync(logsDir, { recursive: true });
 
   const DEFAULT_LOG_TAIL_CHARS = 200_000;

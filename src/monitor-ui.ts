@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 
 import {
+  DATA_DIR,
   GROUPS_DIR,
   NANOCLAW_WEB_UI_ENABLED,
   NANOCLAW_WEB_UI_HOST,
@@ -132,21 +133,30 @@ function serveStaticUi(req: http.IncomingMessage, res: http.ServerResponse): boo
 
 function listContainerRunLogs(groupFolder: string): Array<{
   file: string;
+  fullPath: string;
   mtimeMs: number;
   size: number;
 }> {
-  const logsDir = path.join(GROUPS_DIR, groupFolder, 'logs');
-  if (!fs.existsSync(logsDir)) return [];
+  const logsDirs = [
+    path.join(DATA_DIR, 'sessions', groupFolder, 'logs'),
+    path.join(GROUPS_DIR, groupFolder, 'logs'), // legacy fallback
+  ];
+  const entries = new Map<string, { file: string; fullPath: string; mtimeMs: number; size: number }>();
 
-  return fs
-    .readdirSync(logsDir)
-    .filter((f) => f.startsWith('container-') && f.endsWith('.log'))
-    .map((f) => {
+  for (const logsDir of logsDirs) {
+    if (!fs.existsSync(logsDir)) continue;
+    for (const f of fs.readdirSync(logsDir)) {
+      if (!f.startsWith('container-') || !f.endsWith('.log')) continue;
       const fullPath = path.join(logsDir, f);
       const stat = fs.statSync(fullPath);
-      return { file: f, mtimeMs: stat.mtimeMs, size: stat.size };
-    })
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const current = entries.get(f);
+      if (!current || stat.mtimeMs > current.mtimeMs) {
+        entries.set(f, { file: f, fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
+      }
+    }
+  }
+
+  return Array.from(entries.values()).sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
 function readFileTailBytes(filePath: string, limitBytes: number): string {
@@ -232,7 +242,10 @@ export function startMonitorServer(
         return;
       }
       const files = listContainerRunLogs(group.folder);
-      sendJson(res, 200, { groupFolder: group.folder, files });
+      sendJson(res, 200, {
+        groupFolder: group.folder,
+        files: files.map(({ file, mtimeMs, size }) => ({ file, mtimeMs, size })),
+      });
       return;
     }
 
@@ -259,8 +272,7 @@ export function startMonitorServer(
       }
 
       const bytes = parseBytes(url.searchParams.get('bytes'), 200_000);
-      const fullPath = path.join(GROUPS_DIR, group.folder, 'logs', selected.file);
-      const content = readFileTailBytes(fullPath, bytes);
+      const content = readFileTailBytes(selected.fullPath, bytes);
       sendJson(res, 200, {
         groupFolder: group.folder,
         file: selected.file,
@@ -302,8 +314,7 @@ export function startMonitorServer(
         return;
       }
 
-      const fullPath = path.join(GROUPS_DIR, group.folder, 'logs', selected.file);
-      const content = readFileTailBytes(fullPath, bytes);
+      const content = readFileTailBytes(selected.fullPath, bytes);
       sendJson(res, 200, {
         groupFolder: group.folder,
         source: 'file',

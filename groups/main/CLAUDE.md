@@ -82,17 +82,19 @@ This is the **main channel**, which has elevated privileges.
 
 ## Container Mounts
 
-Main has read-only access to the project and read-write access to its group folder:
+Main has access to the entire project:
 
 | Container Path | Host Path | Access |
 |----------------|-----------|--------|
-| `/workspace/project` | Project root | read-only |
-| `/workspace/group` | `groups/main/` | read-write |
+| `/workspace/project` | Project root | read-write |
+| `/workspace/group` | `data/sessions/main/workspace/` | read-write |
 
 Key paths inside the container:
 - `/workspace/project/store/messages.db` - SQLite database
 - `/workspace/project/store/messages.db` (registered_groups table) - Group config
 - `/workspace/project/groups/` - All group folders
+- `/workspace/project/groups/main/CLAUDE.md` - Persistent main instructions
+- `/workspace/project/groups/main/skills/` - Persistent main local skills
 
 ## Feishu Credentials Source of Truth
 
@@ -110,6 +112,25 @@ Treat `/workspace/project` as NanoClaw's source code.
 - If the user did **not** explicitly ask to extend/fix NanoClaw itself, do not modify source files under `/workspace/project` (e.g. `src/`, `container/`, `docs/`, `ui/`, root scripts/config).
 - For normal one-off task work, write scripts and outputs under `/workspace/group/artifacts/` instead of the project root.
 - Keep `/workspace/project` root clean; avoid creating temporary files there.
+
+## Shared Skills (Main)
+
+Main channel local reusable skills are shared and persistent at:
+
+- `/workspace/project/groups/main/skills` (host: `groups/main/skills`)
+
+Cross-group global skills live at:
+
+- `/workspace/project/groups/global/skills` (host: `groups/global/skills`)
+
+Global skills are mounted read-only into runtime skill discovery. If a main-local skill has the same name, local one overrides global.
+
+## Workspace Hygiene
+
+`/workspace/group` is session workspace (ephemeral working area for files/scripts/artifacts). Keep persistent main config only under `groups/main`:
+
+- `/workspace/project/groups/main/CLAUDE.md`
+- `/workspace/project/groups/main/skills/`
 
 ---
 

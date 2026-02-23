@@ -568,6 +568,19 @@ async function runQuery(
     globalClaudeMd = fs.readFileSync(globalClaudeMdPath, 'utf-8');
   }
 
+  // Main now runs in session workspace, while persistent instructions live in
+  // /workspace/project/groups/main/CLAUDE.md.
+  const mainClaudeMdPath = '/workspace/project/groups/main/CLAUDE.md';
+  let mainClaudeMd: string | undefined;
+  if (containerInput.isMain && fs.existsSync(mainClaudeMdPath)) {
+    mainClaudeMd = fs.readFileSync(mainClaudeMdPath, 'utf-8');
+  }
+
+  const promptAppendParts: string[] = [];
+  if (mainClaudeMd) promptAppendParts.push(mainClaudeMd);
+  if (globalClaudeMd) promptAppendParts.push(globalClaudeMd);
+  const appendedSystemPrompt = promptAppendParts.join('\n\n');
+
   // Discover additional directories mounted at /workspace/extra/*
   // These are passed to the SDK so their CLAUDE.md files are loaded automatically
   const extraDirs: string[] = [];
@@ -591,8 +604,8 @@ async function runQuery(
       additionalDirectories: extraDirs.length > 0 ? extraDirs : undefined,
       resume: sessionId,
       resumeSessionAt: resumeAt,
-      systemPrompt: globalClaudeMd
-        ? { type: 'preset' as const, preset: 'claude_code' as const, append: globalClaudeMd }
+      systemPrompt: appendedSystemPrompt
+        ? { type: 'preset' as const, preset: 'claude_code' as const, append: appendedSystemPrompt }
         : undefined,
       allowedTools: [
         'Bash',
